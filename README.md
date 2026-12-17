@@ -128,4 +128,4 @@ Run `busted` in the repo root. The specs use the shared test helper of reef.nvim
 - [API](docs/API.md), [blink.cmp source](docs/BLINK_SOURCE.md), [path goto](docs/PATH_GOTO.md),
   [completion example](docs/COMPLETION_EXAMPLE.md).
 
-The plugin is at an early stage. I made it for my own setup, so the API can change.
+**Status: stable beta.** I use the plugin every day, and it has automated tests. The API can still change.
