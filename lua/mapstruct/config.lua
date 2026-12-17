@@ -3,8 +3,9 @@
 local M = {}
 
 M.defaults = {
-    -- Required by the Java IPC server.
-    jar_path = "~/tools/java-extensions/mapstruct/mapstruct-path-explorer-repo/target/mapstruct-path-explorer.jar",
+    -- Required: the Java IPC server jar (mapstruct-path-explorer.jar). No default, the user's config sets it;
+    -- scripts/install_mapstruct_path_explorer_server.sh builds it into ~/tools/java-extensions/mapstruct/.
+    jar_path = nil,
 
     -- Project classpath discovery.
     use_jdtls_classpath = true,
@@ -42,6 +43,11 @@ M.defaults = {
     picker_layout = "vertical",
     -- JSON file that keeps the picker's <C-t> "show test references" choice across restarts.
     state_file = vim.fn.stdpath("state") .. "/mapstruct.nvim.json",
+
+    -- Mapper files: completion, path goto and the MapStruct part of `gr` work only in a Java buffer
+    -- whose class name (file name without ".java", or the type of a jdt:// buffer) matches one of
+    -- these Lua patterns. Unanchored, so "Mapper" also matches "MapperUtils"; use "Mapper$" for a suffix.
+    mapper_file_patterns = { "Mapper" },
 }
 
 --- Options in effect: the merged options of the last `setup()`; nil before it.

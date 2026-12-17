@@ -772,7 +772,20 @@ function M.is_in_mapping_context(params)
     return ctx.ok == true
 end
 
---- Check if file is a mapper or builder Java file.
+--- Whether a Java class name matches one of the `mapper_file_patterns` option (Lua patterns).
+---@param class_name string
+---@return boolean
+local function matches_mapper_file_patterns(class_name)
+    for _, pattern in ipairs(config.get().mapper_file_patterns or {}) do
+        if class_name:find(pattern) then
+            return true
+        end
+    end
+    return false
+end
+
+--- Check whether the buffer is a Java mapper file: its class name matches the
+--- `mapper_file_patterns` option.
 ---@param bufnr? integer
 ---@return boolean
 function M.is_mapper_file(bufnr)
@@ -794,12 +807,13 @@ function M.is_mapper_file(bufnr)
         if not type_name then
             return false
         end
-        return (type_name:match("Mapper") or type_name:match("Builder")) ~= nil
+        return matches_mapper_file_patterns(type_name)
     end
 
     local filename = vim.fn.fnamemodify(name, ":t")
     -- return filename:match("Mapper%.java$") ~= nil or filename:match("Builder%.java$") ~= nil
-    return (filename:match("Mapper") or filename:match("Builder")) and filename:match("%.java$")
+    local class_name = filename:match("^(.+)%.java$")
+    return class_name ~= nil and matches_mapper_file_patterns(class_name)
 end
 
 --- Check whether MapStruct path go-to-definition should handle the current cursor.

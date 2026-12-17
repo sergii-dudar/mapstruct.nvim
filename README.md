@@ -1,1 +1,122 @@
-# blink-cmp-java-mapstruct
+# mapstruct.nvim
+
+[MapStruct](https://mapstruct.org/) support for Java in Neovim, close to the MapStruct plugin of IntelliJ IDEA.
+
+![@Mapping completion](https://raw.githubusercontent.com/sergii-dudar/mapstruct-path-explorer/main/docs/images/20260115-015340.png)
+
+![@ValueMapping completion](https://raw.githubusercontent.com/sergii-dudar/mapstruct-path-explorer/main/docs/images/20260115-015424.png)
+
+## Features
+
+- **Path completion** in `@Mapping(source = "...", target = "...")` and `@ValueMapping`, as a
+  [blink.cmp](https://github.com/saghen/blink.cmp) source. Nested paths, collections, records, builders, several
+  source parameters and `@MappingTarget`.
+- **Go to definition** of each path segment, also in a float.
+- **References that know MapStruct**: on a field, `gr` also shows the `@Mapping` lines that map it.
+- **Method types** for other tools: the source parameters and the target type of a mapper method.
+
+It works only in Java files whose class name matches the `mapper_file_patterns` option. The default is
+`{ "Mapper" }`.
+
+## How it works
+
+Treesitter finds the mapping under the cursor. A small Java server,
+[mapstruct-path-explorer](https://github.com/sergii-dudar/mapstruct-path-explorer), resolves the types on the
+project classpath that it gets from jdtls. Neovim talks to the server over a Unix socket. The plugin starts the
+server when it is necessary and stops it when Neovim exits.
+
+## Requirements
+
+- Neovim 0.13 (the version I use and test with) and the Java Treesitter parser.
+- jdtls, attached to the project.
+- Java 25 or later, for the server.
+- [blink.cmp](https://github.com/saghen/blink.cmp), [snacks.nvim](https://github.com/folke/snacks.nvim) and
+  [reef.nvim](https://github.com/sergii-dudar/reef.nvim).
+- Optional: [goto-preview](https://github.com/rmagatti/goto-preview), for go to definition in a float.
+
+## Install
+
+1. Add the plugin and the blink.cmp source ([lazy.nvim](https://github.com/folke/lazy.nvim)):
+
+   ```lua
+   {
+       "sergii-dudar/mapstruct.nvim",
+       lazy = true, -- loads at the first require("mapstruct...")
+       dependencies = { "sergii-dudar/reef.nvim" },
+       opts = {
+           jar_path = "~/tools/java-extensions/mapstruct/mapstruct-path-explorer.jar", -- required, see step 2
+       },
+   },
+   {
+       "saghen/blink.cmp",
+       opts = {
+           sources = {
+               per_filetype = { java = { inherit_defaults = true, "mapstruct" } },
+               providers = {
+                   mapstruct = { name = "mapstruct", module = "mapstruct.blink", async = true },
+               },
+           },
+       },
+   },
+   ```
+
+2. Build the server jar with the script of the plugin (here in the lazy.nvim plugin folder):
+
+   ```bash
+   ~/.local/share/nvim/lazy/mapstruct.nvim/scripts/install_mapstruct_path_explorer_server.sh
+   ```
+
+   The script clones
+   [mapstruct-path-explorer](https://github.com/sergii-dudar/mapstruct-path-explorer) into
+   `~/tools/java-extensions/mapstruct/`, builds it and copies the jar to
+   `~/tools/java-extensions/mapstruct/mapstruct-path-explorer.jar`. Run it again to update the server.
+
+3. Optional: map go to definition and references, for example in `after/ftplugin/java.lua`:
+
+   ```lua
+   vim.keymap.set("n", "gd", function()
+       local mapstruct = require("mapstruct")
+       local cursor = vim.api.nvim_win_get_cursor(0)
+       local params = { bufnr = vim.api.nvim_get_current_buf(), row = cursor[1] - 1, col = cursor[2] }
+       if mapstruct.is_mapper_file() and mapstruct.can_goto_path_definition(params) then
+           mapstruct.goto_path_definition()
+       else
+           vim.lsp.buf.definition()
+       end
+   end, { buffer = true })
+
+   vim.keymap.set("n", "gr", function()
+       require("mapstruct.reference_finder").find_references()
+   end, { buffer = true })
+   ```
+
+## Options
+
+The main options, with their defaults. Only `jar_path` is required:
+
+```lua
+opts = {
+    jar_path = nil, -- required: the server jar
+    java_cmd = "java", -- Java 25 or later
+    use_jdtls_classpath = true, -- take the project classpath from jdtls
+    log_level = vim.log.levels.WARN,
+    picker_layout = "vertical", -- Snacks layout of the references picker
+    mapper_file_patterns = { "Mapper" }, -- Lua patterns for the class names of mapper files
+}
+```
+
+All options are in [lua/mapstruct/config.lua](lua/mapstruct/config.lua).
+
+## Commands
+
+`:MapStructStatus`, `:MapStructRestart`, `:MapStructStop`, `:MapStructPing`, `:MapStructServerStart`.
+
+If something does not work, start with `:MapStructStatus`. Then look at the logs in `stdpath("log")`:
+`mapstruct-source.log` (Neovim side) and `mapstruct-source-server.log` (server side).
+
+## More
+
+- [API](docs/API.md), [blink.cmp source](docs/BLINK_SOURCE.md), [path goto](docs/PATH_GOTO.md),
+  [completion example](docs/COMPLETION_EXAMPLE.md).
+
+The plugin is at an early stage. I made it for my own setup, so the API can change.
