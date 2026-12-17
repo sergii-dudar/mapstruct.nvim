@@ -46,9 +46,10 @@
 -- value gets it for ONE search: the live preference is switched through
 -- workspace/didChangeConfiguration right before the references requests and restored once
 -- they have all answered (override_search_scope). Plain `gr` in a file of the project uses
--- PROJECT_SCOPE (fast, no libraries); `gr` in library code (jdt:// class file, a file outside
--- the jdtls root) stays on the configured `all`; `opts.scope` (`gR` / `gM` in java-config.lua)
--- names the scope explicitly. Entry point:
+-- the `project_search_scope` option (e.g. `projectOnly`: fast, no libraries; default false = no
+-- switch); `gr` in library code (jdt:// class file, a file outside the jdtls root) stays on the
+-- configured `all`; `opts.scope` (`gR` / `gM` in java-config.lua) names the scope explicitly.
+-- Entry point:
 -- `M.find_references(opts)`, registered as the Java `references` navigation handler in
 -- `utils/lang/java/lsp-java.lua`; defers to `opts.fallback` when there is no jdtls
 -- client / no symbol under the cursor.
@@ -60,7 +61,7 @@ local reference_resolver = require("mapstruct.reference_resolver")
 local spinner = require("reef.ui.spinner")
 local logging_util = require("reef.log")
 local config = require("mapstruct.config")
-local log = logging_util.new({ name = "MapStructRefs", filename = "mapstruct-source.log" })
+local log = logging_util.new({ name = "MapStructRefs", filename = "mapstruct.nvim.log" })
 
 -- Search-spinner notifier id + a watchdog timeout (ms) that force-stops it if a jdtls
 -- request ever hangs, so the spinner can never be left spinning.
@@ -208,12 +209,22 @@ local function mapper_impl_supertype_pos(bufnr)
 end
 
 --- Whether a reference's file path denotes a test source. Test references are
---- hidden by default (toggle back with <C-t>). Heuristic: the path contains a
---- `test` directory segment — e.g. `…/src/test/java/…`.
+--- hidden by default (toggle back with <C-t>). Heuristic: the lowercase path matches one of
+--- the `test_path_patterns` option (Lua patterns; default a `test` directory segment — e.g.
+--- `…/src/test/java/…`).
 ---@param file string
 ---@return boolean
 local function is_test_ref(file)
-    return type(file) == "string" and file:lower():find("/test/") ~= nil
+    if type(file) ~= "string" then
+        return false
+    end
+    local path = file:lower()
+    for _, pattern in ipairs(config.get().test_path_patterns or {}) do
+        if path:find(pattern) then
+            return true
+        end
+    end
+    return false
 end
 
 --- Whether a native reference item is the symbol under the cursor (the location
@@ -445,9 +456,32 @@ local function override_search_scope(client, scope)
     end
 end
 
---- `java.search.scope` of a plain `gr` in a project file: project main + test sources, no
---- libraries (~1 s; `all` parses every library source mentioning the name: minutes).
-local PROJECT_SCOPE = "projectOnly"
+--- Last unknown `project_search_scope` value reported, so a wrong option warns once, not per `gr`.
+---@type any
+local warned_project_scope = nil
+
+--- `java.search.scope` of a plain `gr` in a project file: the `project_search_scope` option, e.g.
+--- `projectOnly` = project main + test sources, no libraries (~1 s; `all` parses every library
+--- source mentioning the name: minutes). false / nil = no switch; an unknown value is reported
+--- once and ignored.
+---@return "all"|"main"|"projectOnly"|nil
+local function project_search_scope()
+    local scope = config.get().project_search_scope
+    if not scope then
+        return nil
+    end
+    if SEARCH_SCOPES[scope] then
+        return scope
+    end
+    if warned_project_scope ~= scope then
+        warned_project_scope = scope
+        vim.notify(
+            ("[MapStruct] unknown project_search_scope %s (all | main | projectOnly)"):format(tostring(scope)),
+            vim.log.levels.WARN
+        )
+    end
+    return nil
+end
 
 --- Whether `bufnr` is a file of the project the jdtls `client` serves: a real file under the
 --- client's root. jdt:// class files and files outside the root (extracted dependency
@@ -512,9 +546,10 @@ function M.find_references(opts)
     -- Defer to the plain reference search instead of augmenting. A scoped call must stay
     -- here, though (the scope switch needs our completion hook to restore the setting), so
     -- it runs the plain search itself: no sibling accessors, no @Mapping augmentation.
-    -- Plain `gr` in a project file is such a scoped call (PROJECT_SCOPE); in library code it
-    -- keeps the configured scope and defers.
-    local search_scope = scope or (is_project_buffer(client, bufnr) and PROJECT_SCOPE or nil)
+    -- Plain `gr` in a project file is such a scoped call when the `project_search_scope` option is
+    -- set; in library code (or with the option off) it keeps the configured scope and defers.
+    local project_scope = project_search_scope()
+    local search_scope = scope or (project_scope and is_project_buffer(client, bufnr) and project_scope or nil)
     local augment = true
     if java_ts.is_type_symbol_at(bufnr, row, col) then
         if not search_scope then

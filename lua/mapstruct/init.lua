@@ -8,7 +8,7 @@ local ipc_client = require("mapstruct.ipc_client")
 local context = require("mapstruct.context")
 local classpath_util = require("reef.java.classpath")
 local logging_util = require("reef.log")
-local log = logging_util.new({ name = "MapStruct", filename = "mapstruct-source.log" })
+local log = logging_util.new({ name = "MapStruct", filename = "mapstruct.nvim.log" })
 local spinner = require("reef.ui.spinner")
 
 local M = {}

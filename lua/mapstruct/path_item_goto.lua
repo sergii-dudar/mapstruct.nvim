@@ -498,6 +498,27 @@ local function get_class_parts(type_name)
     return load_fqn, simple_name
 end
 
+--- Set once the missing goto-preview has been reported, so the float fallback warns only once.
+local warned_no_goto_preview = false
+
+--- The goto-preview float API (`goto-preview.lib`), or nil when rmagatti/goto-preview is not
+--- installed: the caller then opens the class in the current window (one warning per session).
+---@return table|nil
+local function goto_preview_lib()
+    local ok, lib = pcall(require, "goto-preview.lib")
+    if ok then
+        return lib
+    end
+    if not warned_no_goto_preview then
+        warned_no_goto_preview = true
+        vim.notify(
+            "[MapStruct] is_open_as_floating_win needs rmagatti/goto-preview: opening in the current window",
+            vim.log.levels.WARN
+        )
+    end
+    return nil
+end
+
 --- Open a Java class with JDTLS and navigate to a member in that class.
 ---@param class_fqn string
 ---@param simple_name string
@@ -511,11 +532,12 @@ local function open_class_member(class_fqn, simple_name, member_name, opts, pref
             return
         end
 
-        if opts.is_open_as_floating_win then
+        local preview_lib = opts.is_open_as_floating_win and goto_preview_lib() or nil
+        if preview_lib then
             local uri = class_result.location.uri or class_result.location.targetUri
             local bufnr = vim.uri.to_buf(uri)
             vim.fn.bufload(bufnr)
-            require("goto-preview.lib").open_floating_win(bufnr, { 1, 0 })
+            preview_lib.open_floating_win(bufnr, { 1, 0 })
         else
             push_current_position_to_jumplist()
             vim.lsp.util.show_document(class_result.location, "utf-8", { focus = true })
@@ -734,7 +756,8 @@ function M.can_goto_path_item_definition(params)
 end
 
 ---@class GoToMapStructOptions
----@field is_open_as_floating_win (boolean|nil) widget to apply icon, default - false
+---@field is_open_as_floating_win (boolean|nil) open the definition in a float, default - false. Needs
+--- rmagatti/goto-preview installed; without it the definition opens in the current window (one warning).
 ---@param opts GoToMapStructOptions|nil of options
 function M.goto_path_item_definitions(opts)
     opts = opts or {}

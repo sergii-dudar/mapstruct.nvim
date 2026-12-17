@@ -14,7 +14,7 @@ M.defaults = {
     -- Java server process.
     java_cmd = "java",
     log_level = vim.log.levels.WARN,
-    log_file = vim.fn.stdpath("log") .. "/mapstruct-source-server.log",
+    log_file = vim.fn.stdpath("log") .. "/mapstruct.nvim-server.log",
 
     -- IPC lifecycle. The JVM binds its socket in roughly 200-300 ms on a warm cache (over a
     -- second on a cold one), so the client polls for the socket file from the start and
@@ -41,6 +41,13 @@ M.defaults = {
     -- MapStruct-aware references picker (reference_finder): any Snacks picker `layout` value, a
     -- preset name or a layout table.
     picker_layout = "vertical",
+    -- jdtls `java.search.scope` for ONE plain `gr` in a project file ("all" | "main" | "projectOnly"),
+    -- restored when the search has answered. "projectOnly" skips library sources (much faster when
+    -- jdtls is configured with "all"). false = no switch: the search runs with the configured scope.
+    project_search_scope = false,
+    -- Test references, hidden in the picker until <C-t>: a reference whose file path, in lowercase,
+    -- matches one of these Lua patterns. Write them in lowercase, e.g. "/integrationtest/" or "/src/it/".
+    test_path_patterns = { "/test/" },
     -- JSON file that keeps the picker's <C-t> "show test references" choice across restarts.
     state_file = vim.fn.stdpath("state") .. "/mapstruct.nvim.json",
 

@@ -1,7 +1,7 @@
 -- Context Parser for MapStruct Completion using Treesitter
 -- Extracts class name and path expression from the current buffer
 
-local log = require("reef.log").new({ name = "MapStruct.Context", filename = "mapstruct-source.log" })
+local log = require("reef.log").new({ name = "MapStruct.Context", filename = "mapstruct.nvim.log" })
 
 local M = {}
 

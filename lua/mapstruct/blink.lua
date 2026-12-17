@@ -4,7 +4,7 @@
 
 local mapstruct = require("mapstruct")
 local logging_util = require("reef.log")
-local log = logging_util.new({ name = "MapStruct.BlinkSource", filename = "mapstruct-source.log" })
+local log = logging_util.new({ name = "MapStruct.BlinkSource", filename = "mapstruct.nvim.log" })
 
 --- @class blink.cmp.Source
 local source = {}

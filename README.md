@@ -11,7 +11,9 @@
 - **Path completion** in `@Mapping(source = "...", target = "...")` and `@ValueMapping`, as a
   [blink.cmp](https://github.com/saghen/blink.cmp) source. Nested paths, collections, records, builders, several
   source parameters and `@MappingTarget`.
-- **Go to definition** of each path segment, also in a float.
+- **Go to definition** of each path segment, also in a float with
+  `goto_path_definition({ is_open_as_floating_win = true })`. The float needs
+  [goto-preview](https://github.com/rmagatti/goto-preview).
 - **References that know MapStruct**: on a field, `gr` also shows the `@Mapping` lines that map it.
 - **Method types** for other tools: the source parameters and the target type of a mapper method.
 
@@ -101,6 +103,8 @@ opts = {
     use_jdtls_classpath = true, -- take the project classpath from jdtls
     log_level = vim.log.levels.WARN,
     picker_layout = "vertical", -- Snacks layout of the references picker
+    project_search_scope = false, -- jdtls search scope for `gr` in project files, e.g. "projectOnly"
+    test_path_patterns = { "/test/" }, -- Lua patterns, in lowercase, for test files (hidden until <C-t>)
     mapper_file_patterns = { "Mapper" }, -- Lua patterns for the class names of mapper files
 }
 ```
@@ -112,7 +116,7 @@ All options are in [lua/mapstruct/config.lua](lua/mapstruct/config.lua).
 `:MapStructStatus`, `:MapStructRestart`, `:MapStructStop`, `:MapStructPing`, `:MapStructServerStart`.
 
 If something does not work, start with `:MapStructStatus`. Then look at the logs in `stdpath("log")`:
-`mapstruct-source.log` (Neovim side) and `mapstruct-source-server.log` (server side).
+`mapstruct.nvim.log` (Neovim side) and `mapstruct.nvim-server.log` (server side).
 
 ## More
 
