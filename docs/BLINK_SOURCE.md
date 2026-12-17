@@ -86,6 +86,9 @@ Hover over any completion item to see detailed documentation including:
 
 ### 1. Build the Java Server
 
+Run `scripts/install_mapstruct_path_explorer_server.sh` of this plugin. It clones or updates the server repo in
+`~/tools/java-extensions/mapstruct/`, builds it and copies the jar to that folder. Or build it by hand:
+
 ```bash
 cd /path/to/mapstruct-path-explorer
 mvn clean package -U
@@ -94,18 +97,19 @@ mvn clean package -U
 
 ### 2. Configure blink.cmp
 
-The source is already configured in `lua/plugins/editor/blink-cmp.lua`. Shared defaults live in
-`modules.java.mapstruct.config`; keep only local overrides here:
+Give the options in the lazy.nvim spec of the plugin (`opts`, see the main README): lazy calls
+`require("mapstruct").setup(opts)` when the plugin loads. The defaults are in `lua/mapstruct/config.lua`.
+The blink provider only names the module:
 
 ```lua
 mapstruct = {
     name = "mapstruct",
-    module = "modules.blink.mapstruct-source",
-    opts = {
-        log_level = vim.log.levels.DEBUG,
-    },
+    module = "mapstruct.blink",
+    async = true,
 },
 ```
+
+Options in the provider `opts` also work: the source then runs `setup()` again with them.
 
 ### 3. Verify Setup
 
@@ -216,7 +220,7 @@ vim.keymap.set('n', '<leader>mp', ':MapStructPing<CR>', { desc = 'MapStruct: Pin
 
 ```lua
 opts = {
-    -- Optional override; default lives in modules.java.mapstruct.config
+    -- Required, no default (the other defaults are in lua/mapstruct/config.lua)
     jar_path = "~/path/to/mapstruct-path-explorer.jar",
 
     -- Use jdtls classpath (includes all project modules and dependencies)
@@ -230,6 +234,10 @@ opts = {
     -- Custom Java command
     -- Default: "java"
     java_cmd = "/usr/bin/java",
+
+    -- Lua patterns for the class names of mapper files: the source works only in these files
+    -- Default: { "Mapper" }
+    mapper_file_patterns = { "Mapper", "Builder" },
 }
 ```
 
@@ -300,7 +308,7 @@ This happens when the server starts with incomplete classpath:
 
 ```lua
 -- In a Java file with MapStruct annotations
-local context = require('modules.blink.mapstruct-source.context')
+local context = require("mapstruct.context")
 local ctx = context.get_completion_context(0, vim.fn.line('.') - 1, vim.fn.col('.'))
 print(vim.inspect(ctx))
 -- Should print: { class_name = "...", path_expression = "...", ... }

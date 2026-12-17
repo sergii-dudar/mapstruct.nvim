@@ -5,7 +5,7 @@ Quick reference for the isolated MapStruct module API.
 ## Module Loading
 
 ```lua
-local mapstruct = require("modules.java.mapstruct")
+local mapstruct = require("mapstruct")
 ```
 
 ## Request Flow - Start to Finish
@@ -99,46 +99,40 @@ User types in @Mapping annotation
 
 ### Default Options
 
-The module comes with defaults from `modules.java.mapstruct.config` and will auto-initialize on first use if
-`setup()` is not called manually.
+The module comes with defaults from `mapstruct.config`. `jar_path` has no default: give it to `setup()`.
 
 ```lua
-local defaults = require("modules.java.mapstruct.config").get_defaults()
+local defaults = require("mapstruct.config").get_defaults()
 ```
 
 ### `setup(opts)`
 
-Initialize the module (optional - auto-initializes with defaults on first use).
+Initialize the module. `jar_path` is required. With lazy.nvim, put the options in the spec `opts`: lazy calls
+`setup(opts)` when the plugin loads.
 
 ```lua
 mapstruct.setup({
-    jar_path = "~/path/to/mapstruct-path-explorer.jar", -- Optional override
+    jar_path = "~/path/to/mapstruct-path-explorer.jar", -- Required, no default
     classpath = "/custom/path",                         -- Optional fallback classpath
     log_level = "INFO",                                 -- Optional override
     log_file = "~/.local/share/nvim/mapstruct.log",     -- Optional override
 })
 ```
 
-**Options are merged with defaults** - you only need to specify what you want to override.
+**Options are merged with defaults** - you only need to specify what you want to override. All options are in
+`lua/mapstruct/config.lua`.
 
 **Returns:** `boolean` - success status
 
 ### Auto-Initialization
 
-If you don't call `setup()`, the module will **automatically initialize with default options** on the first call to `get_completions()`. This means you can use the module without any configuration if the default jar path exists.
-
-```lua
-local mapstruct = require("modules.java.mapstruct")
-
--- No setup needed! Auto-initializes on first use
-mapstruct.get_completions({}, function(result, err)
-    -- Handle completions
-end)
-```
+If you don't call `setup()`, the first call to `get_completions()` runs `setup()` with the default options.
+There is no default `jar_path`, so this shows the error "jar_path is required in setup" and returns no
+completions. Call `setup()` with `jar_path` first.
 
 ### User Commands
 
-User commands (`:MapStructStatus`, `:MapStructRestart`, `:MapStructStop`, `:MapStructPing`) are **automatically created** when `setup()` is called (either manually or via auto-initialization).
+User commands (`:MapStructStatus`, `:MapStructRestart`, `:MapStructStop`, `:MapStructPing`, `:MapStructServerStart`) are **automatically created** when `setup()` succeeds.
 
 ## Core Functions
 
@@ -279,7 +273,7 @@ end
 
 ### `is_mapper_file(bufnr)`
 
-Check if buffer is a Java mapper file (ends with `Mapper.java` or `Builder.java`).
+Check if buffer is a Java mapper file: a `.java` file whose class name matches one of the Lua patterns in `mapper_file_patterns`, default `{ "Mapper" }`. For a `jdt://` buffer the type name is used.
 
 ```lua
 if mapstruct.is_mapper_file() then
@@ -321,7 +315,7 @@ mapstruct.set_log_level(vim.log.levels.DEBUG)
 ## Complete Example
 
 ```lua
-local mapstruct = require("modules.java.mapstruct")
+local mapstruct = require("mapstruct")
 
 -- Initialize
 if not mapstruct.setup({
@@ -384,4 +378,4 @@ Common errors:
 
 ## See Also
 
-- `modules.blink.mapstruct-source` - blink.cmp integration
+- `mapstruct.blink` - blink.cmp integration

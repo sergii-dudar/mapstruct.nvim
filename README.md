@@ -118,6 +118,11 @@ All options are in [lua/mapstruct/config.lua](lua/mapstruct/config.lua).
 If something does not work, start with `:MapStructStatus`. Then look at the logs in `stdpath("log")`:
 `mapstruct.nvim.log` (Neovim side) and `mapstruct.nvim-server.log` (server side).
 
+## Tests
+
+Run `busted` in the repo root. The specs use the shared test helper of reef.nvim. If reef.nvim is not in
+`~/tools/nvim.projects/reef.nvim` or in the lazy.nvim folder, set `REEF_PATH` to its folder.
+
 ## More
 
 - [API](docs/API.md), [blink.cmp source](docs/BLINK_SOURCE.md), [path goto](docs/PATH_GOTO.md),

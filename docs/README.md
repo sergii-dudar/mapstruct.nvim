@@ -5,12 +5,16 @@ This directory contains the isolated MapStruct completion module that can be use
 ## Module Structure
 
 ```
-modules/java/mapstruct/
-├── init.lua         - Main module API (isolated from blink.cmp)
-├── config.lua       - Shared defaults and option merging
-├── context.lua      - Treesitter-based context extraction
-├── server.lua       - Java IPC server lifecycle management
-└── ipc_client.lua   - Unix domain socket IPC client
+lua/mapstruct/
+├── init.lua               - Main module API (isolated from blink.cmp)
+├── config.lua             - Shared defaults and option merging
+├── context.lua            - Treesitter-based context extraction
+├── server.lua             - Java IPC server lifecycle management
+├── ipc_client.lua         - Unix domain socket IPC client
+├── path_item_goto.lua     - Go to the field of a path segment
+├── reference_finder.lua   - MapStruct-aware references (`gr`)
+├── reference_resolver.lua - Treesitter helpers of reference_finder
+└── blink.lua              - blink.cmp source (thin adapter)
 ```
 
 ## Features
@@ -27,9 +31,15 @@ modules/java/mapstruct/
 ### Standalone Usage
 
 ```lua
-local mapstruct = require("modules.java.mapstruct")
+local mapstruct = require("mapstruct")
 
--- Option 1: Use with defaults (auto-initializes on first use)
+-- Initialize first: jar_path is required (no default)
+mapstruct.setup({
+    jar_path = "~/custom/path/to/jar",
+    log_level = "DEBUG",
+})
+
+-- Completions at the cursor
 mapstruct.get_completions({}, function(result, err)
     if err then
         print("Error:", err)
@@ -40,12 +50,6 @@ mapstruct.get_completions({}, function(result, err)
         print(field.name, field.type, field.kind)
     end
 end)
-
--- Option 2: Initialize with custom options
-mapstruct.setup({
-    jar_path = "~/custom/path/to/jar",
-    log_level = "DEBUG",
-})
 
 -- Check if cursor is in a valid MapStruct context
 local is_valid = mapstruct.is_in_mapping_context({
@@ -90,7 +94,7 @@ mapstruct.stop()
 
 ### With blink.cmp
 
-The `modules.blink.mapstruct-source` module is a thin wrapper that adapts the isolated module for blink.cmp:
+The `mapstruct.blink` module is a thin wrapper that adapts the isolated module for blink.cmp:
 
 ```lua
 -- In blink.cmp config
@@ -98,9 +102,9 @@ sources = {
     providers = {
         mapstruct = {
             name = "mapstruct",
-            module = "modules.blink.mapstruct-source",
+            module = "mapstruct.blink",
             opts = {
-                -- Defaults live in modules.java.mapstruct.config.
+                -- Usually the options go in the lazy.nvim spec `opts`. Defaults: lua/mapstruct/config.lua.
                 log_level = "INFO",
             },
         },
@@ -121,7 +125,11 @@ Initialize the MapStruct module.
 - `opts.java_cmd` (string, default: "java"): Java command
 - `opts.classpath` (string, optional): Manual classpath (fallback)
 - `opts.log_level` (string, optional): Log level ("DEBUG", "INFO", "WARN", "ERROR")
-- `opts.log_file` (string, optional): Java server log file path
+- `opts.log_file` (string, default: `stdpath("log")/mapstruct.nvim-server.log`): Java server log file path
+- `opts.picker_layout` (string, default: "vertical"): Snacks layout of the references picker
+- `opts.project_search_scope` (string or false, default: false): jdtls search scope for `gr` in project files, e.g. "projectOnly"
+- `opts.test_path_patterns` (string[], default: `{ "/test/" }`): Lua patterns, in lowercase, for test files of the references picker
+- `opts.mapper_file_patterns` (string[], default: `{ "Mapper" }`): Lua patterns for the class names of mapper files
 
 **Returns:** boolean (success)
 
@@ -188,7 +196,7 @@ Check if cursor is in a valid MapStruct @Mapping annotation.
 
 ### `is_mapper_file(bufnr)`
 
-Check if file is a Java mapper file (ends with Mapper.java or Builder.java).
+Check if file is a Java mapper file: a `.java` file whose class name matches one of the Lua patterns in `mapper_file_patterns`, default `{ "Mapper" }`.
 
 **Parameters:**
 
@@ -230,8 +238,8 @@ Set log level for all MapStruct modules.
 
 ## Dependencies
 
-- `utils.java.jdtls-classpath-util` - jdtls classpath resolution
-- `utils.logging-util` - Logging utilities
+- [reef.nvim](https://github.com/sergii-dudar/reef.nvim) - shared helpers: `reef.java.classpath` (jdtls classpath),
+  `reef.log` (logging) and others
 - `nvim-jdtls` - Java LSP (optional, for automatic classpath)
 - Java 25+ - For Unix domain socket support
 
@@ -253,6 +261,6 @@ This separation allows:
 
 ## Examples
 
-See `modules/blink/mapstruct-source/init.lua` for a complete integration example with blink.cmp.
+See `lua/mapstruct/blink.lua` for a complete integration example with blink.cmp.
 
-For standalone usage examples, see the test files in the project.
+For standalone usage examples, see the specs in `tests/mapstruct/`.
