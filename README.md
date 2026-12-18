@@ -2,9 +2,7 @@
 
 [MapStruct](https://mapstruct.org/) support for Java in Neovim, close to the MapStruct plugin of IntelliJ IDEA.
 
-![@Mapping completion](https://raw.githubusercontent.com/sergii-dudar/mapstruct-path-explorer/main/docs/images/20260115-015340.png)
-
-![@ValueMapping completion](https://raw.githubusercontent.com/sergii-dudar/mapstruct-path-explorer/main/docs/images/20260115-015424.png)
+![Completion in @Mapping and @ValueMapping, a path definition in a float, references with @Mapping](demo/demo.gif)
 
 ## Features
 
@@ -122,6 +120,12 @@ If something does not work, start with `:MapStructStatus`. Then look at the logs
 
 Run `busted` in the repo root. The specs use the shared test helper of reef.nvim. If reef.nvim is not in
 `~/tools/nvim.projects/reef.nvim` or in the lazy.nvim folder, set `REEF_PATH` to its folder.
+
+## Demo
+
+`demo/render.sh` renders the GIF again with [VHS](https://github.com/charmbracelet/vhs). The tape
+`demo/demo.tape` drives a real Neovim with jdtls and blink.cmp, with the keys of my config. The demo project
+uses MapStruct 1.6.3: it and its processor must be in the local Maven repository.
 
 ## More
 
