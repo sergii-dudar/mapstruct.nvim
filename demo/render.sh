@@ -158,7 +158,7 @@ public interface OrderMapper {
 
 # Render one tape with a new project, then remove what the editor wrote outside the project.
 render_tape() {
-    local tape="$1" history_copy file project_path path_hash workspace
+    local tape="$1" history_copy file project_path path_hash workspace state_path
 
     build_project
 
@@ -180,7 +180,15 @@ render_tape() {
             cp -p "$file" "$data_dir/snacks/"
         fi
     done
-    rm -rf "$history_copy" "$demo_state"
+    rm -rf "$history_copy"
+
+    # The state folder, and the entry of the Lua loader cache for a file in it (named with the path of
+    # the folder as given or with its real path, each `/` as `%2f`).
+    if [[ -d "$demo_state" ]]; then
+        state_path="$(cd "$demo_state" && pwd -P)"
+        rm -f "$cache_dir/luac/${demo_state//\//%2f}%2f"* "$cache_dir/luac/${state_path//\//%2f}%2f"*
+        rm -rf "$demo_state"
+    fi
 
     # State that the editor wrote for the demo folder outside its state folder: the list of harpoon
     # (SHA-256 of the path) and the jdtls workspace (the folder name and the first 8 characters of
