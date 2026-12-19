@@ -25,6 +25,34 @@ Treesitter finds the mapping under the cursor. A small Java server,
 project classpath that it gets from jdtls. Neovim talks to the server over a Unix socket. The plugin starts the
 server when it is necessary and stops it when Neovim exits.
 
+## Performance
+
+The plugin is made for speed: the completion must keep up with your typing and must never block the editor.
+
+- **One server for each Neovim.** The Java server starts one time and stays in memory. Each completion is one
+  small request to it.
+- **A local Unix socket.** Neovim and the server send JSON lines over a socket, without HTTP.
+- **Treesitter in Neovim.** The plugin finds the annotation, the method and the path in the syntax tree of the buffer.
+- **Never on the main loop.** The slow steps (a type lookup, `javap`) run asynchronously. You can type while they run.
+- **Caches.** Type locations, method parameters and `javap` output stay in memory for 5 minutes, so the next
+  completion in the mapper is faster.
+
+| Step (demo project) | Time |
+|---|---|
+| ping | 0.1 ms |
+| completion, warm caches | approximately 1 ms |
+| first completion, with the server start | 0.4–0.6 s |
+
+I measured these times with the demo project (see [Demo](#demo)) on an Apple M1 Pro: the median of 50 runs, and
+the range of three server starts. In a large project, the first completion can take more time.
+`:checkhealth mapstruct` shows the ping time on your machine.
+
+## Origin
+
+This plugin is an extraction of working code from my personal Neovim config
+([dotfiles](https://github.com/sergii-dudar/dotfiles/tree/master/nvim/.config/nvim)). I used this code there every day
+before I moved it to its own repository.
+
 ## Requirements
 
 - Neovim 0.13 (the version I use and test with) and the Java Treesitter parser.
@@ -113,7 +141,11 @@ All options are in [lua/mapstruct/config.lua](lua/mapstruct/config.lua).
 
 `:MapStructStatus`, `:MapStructRestart`, `:MapStructStop`, `:MapStructPing`, `:MapStructServerStart`.
 
-If something does not work, start with `:MapStructStatus`. Then look at the logs in `stdpath("log")`:
+`:checkhealth mapstruct` checks the plugins, the options, the jar, Java, jdtls and the server. When the server
+runs, it also shows the time of one ping to the server.
+
+If something does not work, start with `:checkhealth mapstruct` and `:MapStructStatus`. Then look at the logs in
+`stdpath("log")`:
 `mapstruct.nvim.log` (Neovim side) and `mapstruct.nvim-server.log` (server side).
 
 ## Tests
