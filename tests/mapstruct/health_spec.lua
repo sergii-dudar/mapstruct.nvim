@@ -55,9 +55,11 @@ describe("mapstruct.health", function()
         -- A healthy setup: each test changes only what it checks.
         env = {
             parser = true,
-            executables = { java = 1, javap = 1 },
+            executables = { java = 1 },
             readable = 1,
             java_stderr = 'openjdk version "25.0.4" 2025-07-15',
+            java_code = 0,
+            system_error = nil, -- a text: vim.system raises it
             clients = { { root_dir = "/project", attached_buffers = { [7] = true } } },
             jdtls_ready = true,
             status = {
@@ -67,6 +69,7 @@ describe("mapstruct.health", function()
                 ipc_status = { connected = true },
             },
             ping_answers = true,
+            ping_error = nil, -- a text: the ping answers with this error
             pings = 0,
         }
         vim_double.treesitter = {
@@ -90,9 +93,12 @@ describe("mapstruct.health", function()
         end
         vim_double.system = function(cmd)
             env.system_cmd = cmd
+            if env.system_error then
+                error(env.system_error)
+            end
             return {
                 wait = function()
-                    return { code = 0, stdout = "", stderr = env.java_stderr }
+                    return { code = env.java_code, stdout = "", stderr = env.java_stderr }
                 end,
             }
         end
@@ -122,7 +128,7 @@ describe("mapstruct.health", function()
             ping = function(callback)
                 env.pings = env.pings + 1
                 if env.ping_answers then
-                    callback({}, nil)
+                    callback(env.ping_error == nil and {} or nil, env.ping_error)
                 end
             end,
         })
@@ -219,7 +225,7 @@ describe("mapstruct.health", function()
         assert.is_true(has("error", "java is Java 8: the server needs Java 25 or later"))
     end)
 
-    it("reports a java_cmd that is not executable and a missing javap", function()
+    it("reports a java_cmd that is not executable", function()
         -- given
         env.executables = {}
 
@@ -229,7 +235,42 @@ describe("mapstruct.health", function()
         -- then
         assert.is_true(has("error", "java_cmd is not executable: java"))
         assert.is_nil(env.system_cmd)
-        assert.is_true(has("warn", "javap not found"))
+    end)
+
+    it("warns when java -version exits with an error code", function()
+        -- given
+        env.java_code = 1
+
+        -- when
+        health.check()
+
+        -- then
+        assert.is_true(has("warn", "cannot read the Java version of java: exit code 1"))
+        assert.is_false(has("ok", "java: Java"))
+    end)
+
+    it("warns when the output of java -version has no version", function()
+        -- given
+        env.java_stderr = "Unrecognized option"
+
+        -- when
+        health.check()
+
+        -- then
+        assert.is_true(has("warn", "cannot read the Java version of java: unknown output of -version"))
+    end)
+
+    it("warns with the error text when the Java command cannot be run", function()
+        -- given
+        env.system_error = "spawn failed"
+
+        -- when
+        health.check()
+
+        -- then
+        assert.is_true(has("warn", "cannot read the Java version of java: "))
+        assert.is_true(has("warn", "spawn failed"))
+        assert.is_true(has("ok", "jdtls (/project): ready")) -- the check goes on
     end)
 
     it("pings a connected server while its starting flag is still set", function()
@@ -268,15 +309,117 @@ describe("mapstruct.health", function()
         assert.are.equal(0, env.pings)
     end)
 
-    it("does not check jdtls when use_jdtls_classpath is false", function()
+    it("reports a server that starts and is not connected yet, without a ping", function()
         -- given
+        env.status =
+            { running = true, starting = true, socket_path = "/tmp/s.sock", ipc_status = { connected = false } }
+
+        -- when
+        health.check()
+
+        -- then
+        assert.is_true(has("info", "starting"))
+        assert.are.equal(0, count("warn"))
+        assert.are.equal(0, env.pings)
+    end)
+
+    it("warns for a server process without a connected socket, without a ping", function()
+        -- given
+        env.status =
+            { running = true, starting = false, socket_path = "/tmp/s.sock", ipc_status = { connected = false } }
+
+        -- when
+        health.check()
+
+        -- then
+        assert.is_true(has("warn", "running, but the socket is not connected: /tmp/s.sock (:MapStructRestart)"))
+        assert.are.equal(0, env.pings)
+    end)
+
+    it("warns when the ping answers with an error", function()
+        -- given
+        env.ping_error = "Not connected"
+
+        -- when
+        health.check()
+
+        -- then
+        assert.is_true(has("warn", "ping failed: Not connected (:MapStructRestart)"))
+        assert.are.equal(1, env.pings)
+    end)
+
+    it("shows the paths of the two log files", function()
+        -- when
+        health.check()
+
+        -- then
+        assert.is_true(has("info", "Neovim log: /tmp/nvim-test-log/mapstruct.nvim.log"))
+        assert.is_true(has("info", "server log: /tmp/nvim-test-log/mapstruct.nvim-server.log"))
+    end)
+
+    it("names the default log of the server when log_file is false", function()
+        -- given
+        config.options = config.merge({ jar_path = "/jars/mapstruct-path-explorer.jar", log_file = false })
+
+        -- when
+        health.check()
+
+        -- then
+        assert.is_true(has("info", "server log: the default of the server (log_file is not set)"))
+        assert.is_false(has("info", "v:false"))
+        assert.are.equal(0, count("error"))
+    end)
+
+    it("checks jdtls also when use_jdtls_classpath is false", function()
+        -- given: only the server classpath comes from the option; the type lookups still need jdtls
         config.options = config.merge({ jar_path = "/jars/mapstruct-path-explorer.jar", use_jdtls_classpath = false })
 
         -- when
         health.check()
 
         -- then
-        assert.is_true(has("info", "not used: use_jdtls_classpath is false"))
+        assert.is_true(
+            has("info", "use_jdtls_classpath is false: the server classpath comes from the classpath option")
+        )
+        assert.is_true(has("ok", "jdtls (/project): ready"))
+        assert.are.equal(7, env.ready_bufnr)
+    end)
+
+    it("reports that jdtls is not attached when there is no jdtls client", function()
+        -- given
+        env.clients = {}
+
+        -- when
+        health.check()
+
+        -- then
+        assert.is_true(has("info", "jdtls is not attached: open a Java file of the project"))
+        assert.is_nil(env.ready_bufnr)
+    end)
+
+    it("reports a jdtls client that has not loaded the project yet", function()
+        -- given
+        env.jdtls_ready = false
+
+        -- when
+        health.check()
+
+        -- then
+        assert.is_true(has("info", "jdtls (/project): not ready yet"))
+        assert.is_false(has("ok", "jdtls (/project): ready"))
+        assert.are.equal(7, env.ready_bufnr)
+    end)
+
+    it("does not ask a jdtls client that has no attached buffer", function()
+        -- given
+        env.clients = { { root_dir = "/project", attached_buffers = {} } }
+
+        -- when
+        health.check()
+
+        -- then
+        assert.is_true(has("info", "jdtls (/project): no attached buffer"))
+        assert.is_false(has("info", "not ready yet"))
         assert.is_nil(env.ready_bufnr)
     end)
 end)

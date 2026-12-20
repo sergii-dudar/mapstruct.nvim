@@ -24,6 +24,8 @@ local state = {
     read_buffer = "",
     heartbeat_timer = nil,
     connect_token = 0,
+    -- Callback of the connect attempt in progress; nil when no attempt runs.
+    connect_callback = nil,
 }
 
 -- Configuration
@@ -71,6 +73,21 @@ local function fail_pending_requests(reason)
     for _, callback in pairs(pending) do
         vim.schedule(function()
             callback(nil, reason)
+        end)
+    end
+end
+
+--- Report the connect attempt in progress as failed, if there is one.
+--- A cancelled attempt (disconnect, or a newer connect) must still answer its caller: the server
+--- start waits for this callback, and without it the start would never end. Scheduled, so the
+--- caller's failure handling never runs inside the cleanup that cancelled the attempt.
+---@param reason string
+local function fail_pending_connect(reason)
+    local callback = state.connect_callback
+    state.connect_callback = nil
+    if callback then
+        vim.schedule(function()
+            callback(false, reason)
         end)
     end
 end
@@ -256,6 +273,8 @@ end
 --- Polls for the socket file and retries a refused connect until `connect_timeout_ms`: the
 --- server creates the file on bind() and only then listen()s, and the JVM may still be
 --- starting, so an early attempt can legitimately fail without anything being wrong.
+--- The callback runs exactly one time: on success, on timeout, and also when `disconnect()` or
+--- a newer `connect()` cancels this attempt.
 ---@param socket_path string
 ---@param callback? fun(success: boolean, err?: string)
 ---@return boolean
@@ -267,20 +286,29 @@ function M.connect(socket_path, callback)
         return true
     end
 
+    -- An attempt that is still in progress is replaced by this one: answer its caller.
+    fail_pending_connect("Connect superseded")
+
     config.socket_path = socket_path
     state.connect_token = state.connect_token + 1
     local connect_token = state.connect_token
+    state.connect_callback = callback
     local started_at = uv.now()
     local last_error = "socket file not found"
 
     close_socket()
     state.connected = false
 
+    --- Answer the caller of this attempt, unless the attempt was cancelled (then
+    --- `fail_pending_connect` has answered already).
+    ---@param success boolean
+    ---@param err? string
     local function finish(success, err)
         if connect_token ~= state.connect_token then
             return
         end
 
+        state.connect_callback = nil
         if callback then
             callback(success, err)
         end
@@ -438,7 +466,7 @@ function M.request(method, params, callback)
     end)
 end
 
---- Disconnect from the server and fail pending requests.
+--- Disconnect from the server, fail pending requests and a connect attempt in progress.
 ---@param reason? string
 function M.disconnect(reason)
     stop_heartbeat()
@@ -448,6 +476,7 @@ function M.disconnect(reason)
 
     state.connected = false
     fail_pending_requests(reason or "Disconnected")
+    fail_pending_connect(reason or "Disconnected")
     state.read_buffer = ""
 end
 

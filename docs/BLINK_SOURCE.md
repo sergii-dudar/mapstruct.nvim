@@ -320,7 +320,7 @@ Enable debug logging in `server.lua` by changing `vim.log.levels.DEBUG` to `vim.
 
 ## Requirements
 
-- Neovim 0.12.3+
+- Neovim 0.13
 - Java 25+ (for Unix domain socket support and SequencedCollection support)
 - `mfussenegger/nvim-jdtls` (for automatic classpath resolution)
 - `saghen/blink.cmp`

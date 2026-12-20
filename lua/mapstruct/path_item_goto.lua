@@ -1,50 +1,27 @@
 local util = require("reef.util")
 local mapstruct = require("mapstruct")
 local jdtls_util = require("reef.java.jdtls")
+local lsp_util = require("reef.lsp")
 
 local M = {}
 
--- Cache project root (git root or cwd) - this won't change during session
--- local git_root = vim.fn.systemlist("git rev-parse --show-toplevel")[1]
--- local project_root = (git_root and git_root ~= "") and git_root or vim.fn.getcwd()
+-- A member that is not declared in the class of the path is searched in the supertypes of that
+-- class (see `find_member_in_hierarchy`). Limits of that search: the depth of the supertype
+-- chain, the number of jdtls `textDocument/definition` requests for one goto, and the time
+-- that one such request can take (a request without an answer must not leave the goto
+-- without a jump and without a message).
+local MAX_SUPERTYPE_DEPTH = 5
+local MAX_SUPERTYPE_LOOKUPS = 10
+local SUPERTYPE_LOOKUP_TIMEOUT_MS = 3000
 
--- Try to find a Java file directly in the project by FQN
--- This is much faster than using jdtls for project files
--- @param class_fqn Fully qualified class name (e.g., "com.example.Address")
--- @return file_path or nil if not found
-local function find_project_file(class_fqn)
-    -- Convert FQN to relative path: com.example.Address -> com/example/Address.java
-    local relative_path = class_fqn:gsub("%.", "/") .. ".java"
-
-    -- Search patterns with ** to match both single and multi-module projects
-    -- **/ matches zero or more directories, so it finds:
-    -- - project/src/main/java/Foo.java (single-module)
-    -- - project/module-a/src/main/java/Foo.java (multi-module)
-    -- - project/services/user-service/src/main/java/Foo.java (nested multi-module)
-    local search_patterns = {
-        "**/src/main/java/" .. relative_path,
-        "**/src/test/java/" .. relative_path,
-        "**/src/" .. relative_path,
-    }
-
-    for _, pattern in ipairs(search_patterns) do
-        local matches = vim.fn.glob(project_root .. "/" .. pattern, false, true)
-        if matches and #matches > 0 then
-            -- Return first match (most likely the correct one)
-            return matches[1]
-        end
-    end
-
-    -- Last resort: Generic glob search for non-standard directories
-    local glob_pattern = "**/" .. relative_path
-    local matches = vim.fn.glob(project_root .. "/" .. glob_pattern, false, true)
-
-    if matches and #matches > 0 then
-        return matches[1]
-    end
-
-    return nil
-end
+-- tree-sitter-java node types of a type declaration. Each can contain nested type declarations.
+local TYPE_DECLARATION_NODES = {
+    class_declaration = true,
+    interface_declaration = true,
+    enum_declaration = true,
+    record_declaration = true,
+    annotation_type_declaration = true,
+}
 
 -- Member matchers (each returns the 0-indexed column of the member on `line`, or nil).
 -- Kept separate so `find_field_position` can order them by the mapping side we came from
@@ -53,14 +30,23 @@ end
 -- (`segment_id`) but accessors in camelCase (`getSegmentId`), so matching the camelCase
 -- member against a field declaration is unreliable while the accessor is exact.
 
---- A field / record-component DECLARATION: a type token (word, `>` or `]` for generics
---- / arrays) then the name then a terminator (`;` `=` `,` `)`). Requiring a preceding
---- type avoids matching a bare mention such as `return name;` before the real field.
+--- A field / record-component DECLARATION: a token that can end a type (a word character,
+--- `>` or `]` for generics / arrays), then the name, then a terminator (`;` `=` `,` `)`).
+--- The token before the name rejects an assignment (`this.name = name;`) and a call
+--- argument (`foo(a, name)`). It does NOT reject every plain mention: `return name;` matches
+--- too, because `return` ends in a word character. The scan keeps the first hit in the
+--- class, and a field is normally declared before the methods that mention it.
+--- With `allow_eol` the end of the line is a terminator too: the last component of a record
+--- header that is written on several lines has no `,` or `)` after it on its line.
 ---@param line string
 ---@param esc string vim.pesc'd member name
+---@param allow_eol? boolean accept the end of the line as a terminator (record header)
 ---@return integer|nil col 0-indexed
-local function find_field_decl(line, esc)
+local function find_field_decl(line, esc, allow_eol)
     local c = line:find('[^"][%w_>%]]%s+' .. esc .. "%f[^%w_]%s*[;=,)]")
+    if not c and allow_eol then
+        c = line:find('[^"][%w_>%]]%s+' .. esc .. "%s*$")
+    end
     if c then
         local name_start = line:find(esc .. "%f[^%w_]", c)
         return name_start and name_start - 1 or c - 1
@@ -68,21 +54,24 @@ local function find_field_decl(line, esc)
     return nil
 end
 
---- JavaBeans getter `getName(` (name capitalized). Exact regardless of field casing.
+--- JavaBeans getter `getName(`, or `isName(` for a boolean property (name capitalized).
+--- Exact regardless of field casing. The left word boundary keeps a longer method name that
+--- ends in the same text (`targetName(`) from matching.
 ---@param line string
 ---@param ecap string vim.pesc'd capitalized name
 ---@return integer|nil col 0-indexed
 local function find_getter(line, ecap)
-    local c = line:find("get" .. ecap .. "%s*%(")
+    local c = line:find("%f[%w_]get" .. ecap .. "%s*%(") or line:find("%f[%w_]is" .. ecap .. "%s*%(")
     return c and c - 1 or nil
 end
 
---- JavaBeans setter `setName(` (name capitalized).
+--- JavaBeans setter `setName(` (name capitalized). The left word boundary keeps a longer
+--- method name that ends in the same text (`resetName(`) from matching.
 ---@param line string
 ---@param ecap string vim.pesc'd capitalized name
 ---@return integer|nil col 0-indexed
 local function find_setter(line, ecap)
-    local c = line:find("set" .. ecap .. "%s*%(")
+    local c = line:find("%f[%w_]set" .. ecap .. "%s*%(")
     return c and c - 1 or nil
 end
 
@@ -130,16 +119,31 @@ local function find_enum_const(line, esc)
     end
 end
 
--- Find the line number of a field or method (getter/setter/builder) in a Java class.
--- Matchers are tried by preference (see `pref`): the FIRST hit of each matcher is recorded
--- while scanning the class body, then the highest-priority matcher that hit wins — so
--- physical order in the file never lets a lower-priority form (e.g. the field) beat a
--- higher-priority one (e.g. the getter) that appears later.
--- @param bufnr buffer number (0 for current buffer)
--- @param class_name the name of the class (can be inner class)
--- @param field_name the field name to search for
--- @param pref { attribute_type?: "source"|"target", is_enum?: boolean } mapping side hint
--- @return line number (1-indexed), column (0-indexed) or nil, nil if not found
+--- Count the `{` and `}` of a line of Java code. String literals, character literals and a
+--- `//` comment are ignored, so that a brace in a text (`"}"`) does not change the depth.
+---@param code string
+---@return integer opens
+---@return integer closes
+local function count_braces(code)
+    local stripped = code:gsub("\\.", ""):gsub('"[^"]*"', ""):gsub("'[^']*'", ""):gsub("//.*$", "")
+    local _, opens = stripped:gsub("{", "")
+    local _, closes = stripped:gsub("}", "")
+    return opens, closes
+end
+
+--- Find the position of a field or method (getter/setter/builder) in a Java class.
+--- Only the lines of the class are scanned: from its declaration line to the line that closes
+--- its body, so that a later sibling type or the enclosing type cannot give a hit.
+--- Matchers are tried by preference (see `pref`): the FIRST hit of each matcher is recorded
+--- while scanning the class, then the highest-priority matcher that hit wins — so
+--- physical order in the file never lets a lower-priority form (e.g. the field) beat a
+--- higher-priority one (e.g. the getter) that appears later.
+---@param bufnr integer|nil buffer number (0 or nil for the current buffer)
+---@param class_name string simple name of the class (can be an inner class)
+---@param field_name string the member name to search for
+---@param pref? { attribute_type?: "source"|"target", is_enum?: boolean } mapping side hint
+---@return integer|nil line 1-indexed, nil when the member is not found
+---@return integer|nil col 0-indexed
 local function find_field_position(bufnr, class_name, field_name, pref)
     bufnr = bufnr or 0
     pref = pref or {}
@@ -149,11 +153,12 @@ local function find_field_position(bufnr, class_name, field_name, pref)
     local capitalized = field_name:sub(1, 1):upper() .. field_name:sub(2)
     local escaped_capitalized = vim.pesc(capitalized)
 
-    -- Named matchers, bound to this member's escaped forms.
+    -- Named matchers, bound to this member's escaped forms. Each gets the line and
+    -- `in_record_header` (true on the lines of a record header, before the body opens).
     local field = {
         name = "field",
-        fn = function(l)
-            return find_field_decl(l, escaped_field_name)
+        fn = function(l, in_record_header)
+            return find_field_decl(l, escaped_field_name, in_record_header)
         end,
     }
     local getter = {
@@ -203,48 +208,60 @@ local function find_field_position(bufnr, class_name, field_name, pref)
     -- Pre-compile class detection patterns
     -- Use word boundary to handle cases where class name is at end of line
     local escaped_class_name = vim.pesc(class_name)
+    local record_pattern = "record%s+" .. escaped_class_name .. "%f[^%w_]"
     local class_patterns = {
         "class%s+" .. escaped_class_name .. "%f[^%w_]",
         "interface%s+" .. escaped_class_name .. "%f[^%w_]",
-        "record%s+" .. escaped_class_name .. "%f[^%w_]",
+        record_pattern,
         "enum%s+" .. escaped_class_name .. "%f[^%w_]",
     }
 
+    -- The target class starts at its declaration line and ends where its body closes.
+    -- `body_depth` counts the open `{` after the class name; `body_opened` says that the `{`
+    -- of the body was seen (it can be on a later line than the name).
     local in_target_class = false
-    local class_depth = 0
-    local brace_depth = 0
+    local in_record = false
+    local body_opened = false
+    local body_depth = 0
     local hits = {} -- matcher name -> { line_num, col }
 
     for line_num, line in ipairs(lines) do
+        -- The part of the line whose braces belong to the class: on the declaration line
+        -- only the text after the class name (an annotation before it can have its own `{}`).
+        local class_code = line
+
         -- Check if we found the target class/record (optimized)
         if not in_target_class then
             for _, pattern in ipairs(class_patterns) do
-                if line:match(pattern) then
+                local _, name_end = line:find(pattern)
+                if name_end then
                     in_target_class = true
-                    class_depth = brace_depth
+                    in_record = pattern == record_pattern
+                    body_opened = false
+                    body_depth = 0
+                    class_code = line:sub(name_end + 1)
                     break
                 end
             end
         end
 
-        -- Track brace depth (count all at once)
-        local open_count = select(2, line:gsub("[{(]", ""))
-        local close_count = select(2, line:gsub("[})]", ""))
-        brace_depth = brace_depth + open_count - close_count
-
         -- While inside the target class, record the first hit of each matcher.
         if in_target_class then
+            local in_record_header = in_record and not body_opened
             for _, matcher in ipairs(order) do
                 if not hits[matcher.name] then
-                    local col = matcher.fn(line)
+                    local col = matcher.fn(line, in_record_header)
                     if col then
                         hits[matcher.name] = { line_num, col }
                     end
                 end
             end
 
-            -- Exit the target class when we close its braces
-            if brace_depth < class_depth then
+            -- Leave the target class on the line that closes its body.
+            local opens, closes = count_braces(class_code)
+            body_opened = body_opened or opens > 0
+            body_depth = body_depth + opens - closes
+            if body_opened and body_depth <= 0 then
                 in_target_class = false
             end
         end
@@ -286,39 +303,273 @@ local function push_current_position_to_jumplist()
     return ok and pushed == true
 end
 
--- Search for field and navigate to it
--- Extracted to avoid code duplication
+--- Find a member in one class buffer. A Lombok builder (`PersonBuilder`) has no source of its
+--- own, so when the member is not found for such a name the owner class (`Person`) is searched.
+---@param bufnr integer
+---@param simple_name string simple class name
+---@param member_name string
 ---@param pref? { attribute_type?: "source"|"target", is_enum?: boolean } mapping side hint
-local function navigate_to_field(simple_name, member_name, opts, pref)
-    opts = opts or {}
-    vim.schedule(function()
-        local attempts = 0
-        while attempts < 2 do
-            local line_num, col = find_field_position(0, simple_name, member_name, pref)
+---@return integer|nil line 1-indexed, nil when the member is not found
+---@return integer|nil col 0-indexed
+---@return string searched_name the class name of the last search (the owner of a builder)
+local function find_member_in_class(bufnr, simple_name, member_name, pref)
+    local line_num, col = find_field_position(bufnr, simple_name, member_name, pref)
+    if not line_num and vim.endswith(simple_name, "Builder") and #simple_name > #"Builder" then
+        simple_name = simple_name:sub(1, #simple_name - #"Builder")
+        line_num, col = find_field_position(bufnr, simple_name, member_name, pref)
+    end
+    return line_num, col, simple_name
+end
 
-            if line_num then
-                if opts.push_jump ~= false then
-                    push_current_position_to_jumplist()
+--- Find the declaration node of the type `class_name` (top-level or nested), in source order.
+---@param node TSNode the `program` node or the body of a type
+---@param bufnr integer
+---@param class_name string simple type name
+---@return TSNode|nil
+local function find_type_declaration(node, bufnr, class_name)
+    for child in node:iter_children() do
+        local node_type = child:type()
+        if TYPE_DECLARATION_NODES[node_type] then
+            local name_node = child:field("name")[1]
+            if name_node and vim.treesitter.get_node_text(name_node, bufnr) == class_name then
+                return child
+            end
+            local body = child:field("body")[1]
+            local nested = body and find_type_declaration(body, bufnr, class_name)
+            if nested then
+                return nested
+            end
+        elseif node_type == "enum_body_declarations" then
+            -- The members of an enum are one level below its body.
+            local nested = find_type_declaration(child, bufnr, class_name)
+            if nested then
+                return nested
+            end
+        end
+    end
+    return nil
+end
+
+--- The identifier that names a type in an `extends` clause: `Base`, `Base<T>` and
+--- `pkg.Outer.Base` all give the node of `Base`.
+---@param type_node TSNode|nil
+---@return TSNode|nil
+local function type_name_node(type_node)
+    if not type_node then
+        return nil
+    end
+    local node_type = type_node:type()
+    if node_type == "type_identifier" then
+        return type_node
+    end
+    if node_type == "generic_type" then
+        return type_name_node(type_node:named_child(0))
+    end
+    if node_type == "scoped_type_identifier" then
+        local last
+        for child in type_node:iter_children() do
+            if child:type() == "type_identifier" then
+                last = child
+            end
+        end
+        return last
+    end
+    return nil
+end
+
+--- Find where the supertypes of a type are named in its declaration: the superclass of a
+--- class, or the extended interfaces of an interface in source order. The interfaces that a
+--- class, record or enum implements are not included. Treesitter-based; an empty list when
+--- the buffer has no Java parser or the type is not declared in it.
+---@param bufnr integer
+---@param class_name string simple type name
+---@return { row: integer, col: integer, name: string }[] 0-indexed row and byte column of each supertype name
+local function find_supertype_positions(bufnr, class_name)
+    local positions = {}
+    -- Treesitter can raise for a buffer that it cannot parse: no supertypes then.
+    pcall(function()
+        local parser = vim.treesitter.get_parser(bufnr, "java")
+        local tree = parser and parser:parse()[1]
+        local declaration = tree and find_type_declaration(tree:root(), bufnr, class_name)
+        if not declaration then
+            return
+        end
+
+        local type_nodes = {}
+        if declaration:type() == "class_declaration" then
+            local superclass = declaration:field("superclass")[1]
+            type_nodes[1] = superclass and superclass:named_child(0)
+        elseif declaration:type() == "interface_declaration" then
+            for child in declaration:iter_children() do
+                if child:type() == "extends_interfaces" then
+                    local type_list = child:named_child(0)
+                    for index = 0, (type_list and type_list:named_child_count() or 0) - 1 do
+                        type_nodes[#type_nodes + 1] = type_list:named_child(index)
+                    end
                 end
-                vim.api.nvim_win_set_cursor(0, { line_num, col or 0 })
-                vim.cmd("normal! zz") -- Center the screen
+            end
+        end
+
+        for _, type_node in ipairs(type_nodes) do
+            local name_node = type_name_node(type_node)
+            if name_node then
+                local row, col = name_node:start()
+                positions[#positions + 1] =
+                    { row = row, col = col, name = vim.treesitter.get_node_text(name_node, bufnr) }
+            end
+        end
+    end)
+    return positions
+end
+
+--- URI of the first location of a `textDocument/definition` result (`Location`,
+--- `Location[]` or `LocationLink[]`).
+---@param result any
+---@return string|nil
+local function first_location_uri(result)
+    if type(result) ~= "table" then
+        return nil
+    end
+    local location = result[1] or result
+    if type(location) ~= "table" then
+        return nil
+    end
+    local uri = location.uri or location.targetUri
+    return type(uri) == "string" and uri or nil
+end
+
+--- Ask jdtls where the type that is named at a position of a buffer is declared.
+--- `callback` is called exactly one time: with the URI of the declaration, or with nil when
+--- there is no answer (an empty result, a request that could not be sent, or the timeout).
+---@param client vim.lsp.Client jdtls
+---@param bufnr integer buffer that names the type
+---@param position { row: integer, col: integer } 0-indexed row and byte column of the type name
+---@param callback fun(uri: string|nil, timed_out: boolean)
+local function request_type_definition(client, bufnr, position, callback)
+    local settled = false
+
+    --- Answer the caller one time; later answers (a late response, the timeout) are dropped.
+    ---@param uri string|nil
+    ---@param timed_out? boolean
+    local function settle(uri, timed_out)
+        if settled then
+            return
+        end
+        settled = true
+        callback(uri, timed_out == true)
+    end
+
+    local line = vim.api.nvim_buf_get_lines(bufnr, position.row, position.row + 1, false)[1] or ""
+    local params = {
+        textDocument = { uri = vim.uri.from_buf(bufnr) },
+        position = {
+            line = position.row,
+            character = vim.str_utfindex(line, client.offset_encoding or "utf-16", position.col, false),
+        },
+    }
+    local ok, sent = pcall(client.request, client, "textDocument/definition", params, function(_, result)
+        vim.schedule(function()
+            settle(first_location_uri(result))
+        end)
+    end)
+    if not ok or not sent then
+        settle(nil)
+        return
+    end
+    vim.defer_fn(function()
+        settle(nil, true)
+    end, SUPERTYPE_LOOKUP_TIMEOUT_MS)
+end
+
+--- Where a member was found: the loaded buffer and URI of the declaring class, the 1-indexed
+--- line and the 0-indexed column.
+---@alias mapstruct.MemberHit { bufnr: integer, uri: string, line: integer, col: integer }
+
+--- Find a member in a class and, when it is not declared there, in the supertypes of the
+--- class: the superclass chain of a class, the extended interfaces of an interface (in
+--- order, depth first). Each supertype is resolved with a jdtls `textDocument/definition`
+--- request on its name in the `extends` clause, and its buffer is loaded for the search.
+--- The search stops at `MAX_SUPERTYPE_DEPTH` levels, after `MAX_SUPERTYPE_LOOKUPS` requests,
+--- or when jdtls does not answer a request in time. Without a jdtls client only the first
+--- class is searched.
+--- `callback` is called exactly one time, with the hit (or nil) and the class name that was
+--- searched in the first class (the owner for a Lombok builder).
+---@param start { bufnr: integer, uri: string, class_name: string } loaded buffer of the class of the path
+---@param member_name string
+---@param pref? { attribute_type?: "source"|"target", is_enum?: boolean } mapping side hint
+---@param callback fun(hit: mapstruct.MemberHit|nil, searched_name: string)
+local function find_member_in_hierarchy(start, member_name, pref, callback)
+    local client = lsp_util.get_client_by_name("jdtls")
+    local lookups = 0
+    local visited = { [start.uri .. "#" .. start.class_name] = true }
+    local first_searched_name = start.class_name
+
+    --- Search one class, then its supertypes. `done` gets the hit, or nil.
+    ---@param class { bufnr: integer, uri: string, class_name: string }
+    ---@param depth integer 0 for the class of the path
+    ---@param done fun(hit: mapstruct.MemberHit|nil)
+    local function search(class, depth, done)
+        local line_num, col, searched_name = find_member_in_class(class.bufnr, class.class_name, member_name, pref)
+        if depth == 0 then
+            first_searched_name = searched_name
+        end
+        if line_num then
+            done({ bufnr = class.bufnr, uri = class.uri, line = line_num, col = col or 0 })
+            return
+        end
+        if not client or depth >= MAX_SUPERTYPE_DEPTH then
+            done(nil)
+            return
+        end
+
+        local positions = find_supertype_positions(class.bufnr, class.class_name)
+        if #positions == 0 and searched_name ~= class.class_name then
+            -- A Lombok builder is not in the source: use the supertypes of its owner.
+            positions = find_supertype_positions(class.bufnr, searched_name)
+        end
+
+        local index = 0
+        --- Resolve and search the next supertype of this class; `done(nil)` after the last one.
+        local function next_supertype()
+            index = index + 1
+            local position = positions[index]
+            if not position or lookups >= MAX_SUPERTYPE_LOOKUPS then
+                done(nil)
                 return
             end
 
-            -- support goto for lombok builder
-            if vim.endswith(simple_name, "Builder") then
-                simple_name = simple_name:gsub("Builder$", "")
-            else
-                break
-            end
+            lookups = lookups + 1
+            request_type_definition(client, class.bufnr, position, function(uri, timed_out)
+                if timed_out then
+                    lookups = MAX_SUPERTYPE_LOOKUPS -- jdtls does not answer: make no more requests
+                end
+                local key = uri and (uri .. "#" .. position.name)
+                if not key or visited[key] then
+                    next_supertype()
+                    return
+                end
+                visited[key] = true
 
-            attempts = attempts + 1
+                local super_bufnr = vim.uri.to_buf(uri)
+                if not pcall(vim.fn.bufload, super_bufnr) then
+                    next_supertype()
+                    return
+                end
+                search({ bufnr = super_bufnr, uri = uri, class_name = position.name }, depth + 1, function(hit)
+                    if hit then
+                        done(hit)
+                    else
+                        next_supertype()
+                    end
+                end)
+            end)
         end
 
-        vim.notify(
-            string.format("[MapStruct] Field '%s' not found in class '%s'", member_name, simple_name),
-            vim.log.levels.WARN
-        )
+        next_supertype()
+    end
+
+    search(start, 0, function(hit)
+        callback(hit, first_searched_name)
     end)
 end
 
@@ -498,8 +749,19 @@ local function get_class_parts(type_name)
     return load_fqn, simple_name
 end
 
---- Set once the missing goto-preview has been reported, so the float fallback warns only once.
-local warned_no_goto_preview = false
+--- Set once the float fallback has been reported, so that it warns only once in a session.
+local warned_float_fallback = false
+
+--- Report, one time in a session, that a definition opens in the current window and not in
+--- a float.
+---@param message string
+local function warn_float_fallback(message)
+    if warned_float_fallback then
+        return
+    end
+    warned_float_fallback = true
+    vim.notify(message, vim.log.levels.WARN)
+end
 
 --- The goto-preview float API (`goto-preview.lib`), or nil when rmagatti/goto-preview is not
 --- installed: the caller then opens the class in the current window (one warning per session).
@@ -509,41 +771,101 @@ local function goto_preview_lib()
     if ok then
         return lib
     end
-    if not warned_no_goto_preview then
-        warned_no_goto_preview = true
-        vim.notify(
-            "[MapStruct] is_open_as_floating_win needs rmagatti/goto-preview: opening in the current window",
-            vim.log.levels.WARN
-        )
-    end
+    warn_float_fallback(
+        "[MapStruct] is_open_as_floating_win needs rmagatti/goto-preview: opening in the current window"
+    )
     return nil
 end
 
---- Open a Java class with JDTLS and navigate to a member in that class.
+--- Show a loaded class buffer: in a goto-preview float when `opts.is_open_as_floating_win` is
+--- set, else in the origin window. The fallback to the origin window (one warning per
+--- session) is used when goto-preview is missing and when it cannot open the float, for
+--- example because its `setup()` was not called.
+---@param bufnr integer loaded buffer of the class
+---@param location table LSP location of the class: its `uri`, and a `range` for the cursor when `position` is nil
+---@param position integer[]|nil { line (1-indexed), col (0-indexed) } of the member; nil = the class itself
+---@param opts table goto options
+---@param origin_win integer window of the goto; the caller made sure that it is the current window
+local function show_class_position(bufnr, location, position, opts, origin_win)
+    local preview_lib = opts.is_open_as_floating_win and goto_preview_lib() or nil
+    if preview_lib then
+        -- goto-preview puts the cursor of the float on the position itself, so this does not
+        -- depend on its `focus_on_open` option.
+        local ok, preview_win = pcall(preview_lib.open_floating_win, bufnr, position or { 1, 0 })
+        if ok then
+            if position and type(preview_win) == "number" and vim.api.nvim_win_is_valid(preview_win) then
+                vim.api.nvim_win_call(preview_win, function()
+                    vim.cmd("normal! zz") -- Center the screen
+                end)
+            end
+            return
+        end
+        -- With `ok` false, `preview_win` is the error message.
+        warn_float_fallback(
+            "[MapStruct] goto-preview could not open the float (is its setup() called?): "
+                .. "opening in the current window. "
+                .. tostring(preview_win)
+        )
+    end
+
+    push_current_position_to_jumplist()
+    vim.lsp.util.show_document(location, "utf-8", { focus = true })
+    if position and vim.api.nvim_win_get_buf(origin_win) == bufnr then
+        vim.api.nvim_win_set_cursor(origin_win, position)
+        vim.api.nvim_win_call(origin_win, function()
+            vim.cmd("normal! zz") -- Center the screen
+        end)
+    end
+end
+
+--- Open a Java class with JDTLS and navigate to a member of that class. A member that is not
+--- declared in the class is searched in its supertypes (see `find_member_in_hierarchy`).
+--- The answers are asynchronous: when the user has left `origin_win` in the meantime,
+--- nothing is opened and the cursor does not move.
 ---@param class_fqn string
 ---@param simple_name string
 ---@param member_name string
 ---@param opts table
----@param pref? { attribute_type?: "source"|"target", is_enum?: boolean } mapping side hint
-local function open_class_member(class_fqn, simple_name, member_name, opts, pref)
+---@param pref { attribute_type?: "source"|"target", is_enum?: boolean }|nil mapping side hint
+---@param origin_win integer window that was current when the goto started
+local function open_class_member(class_fqn, simple_name, member_name, opts, pref, origin_win)
     jdtls_util.jdt_load_unique_class(class_fqn, function(class_result)
         if not class_result or not class_result.location then
             vim.notify("[MapStruct] Could not load class: " .. class_fqn, vim.log.levels.ERROR)
             return
         end
-
-        local preview_lib = opts.is_open_as_floating_win and goto_preview_lib() or nil
-        if preview_lib then
-            local uri = class_result.location.uri or class_result.location.targetUri
-            local bufnr = vim.uri.to_buf(uri)
-            vim.fn.bufload(bufnr)
-            preview_lib.open_floating_win(bufnr, { 1, 0 })
-        else
-            push_current_position_to_jumplist()
-            vim.lsp.util.show_document(class_result.location, "utf-8", { focus = true })
+        if vim.api.nvim_get_current_win() ~= origin_win then
+            return
         end
 
-        navigate_to_field(simple_name, member_name, { push_jump = false }, pref)
+        local location = class_result.location
+        local uri = location.uri or location.targetUri
+        local bufnr = type(uri) == "string" and vim.uri.to_buf(uri) or nil
+        if not bufnr or not pcall(vim.fn.bufload, bufnr) then
+            vim.notify("[MapStruct] Could not load class: " .. class_fqn, vim.log.levels.ERROR)
+            return
+        end
+
+        -- The search runs on the next tick, as before: the text of the buffer is in place then.
+        vim.schedule(function()
+            local start = { bufnr = bufnr, uri = uri, class_name = simple_name }
+            find_member_in_hierarchy(start, member_name, pref, function(hit, searched_name)
+                if vim.api.nvim_get_current_win() ~= origin_win then
+                    return
+                end
+
+                if hit then
+                    show_class_position(hit.bufnr, { uri = hit.uri }, { hit.line, hit.col }, opts, origin_win)
+                    return
+                end
+
+                show_class_position(bufnr, location, nil, opts, origin_win)
+                vim.notify(
+                    string.format("[MapStruct] Field '%s' not found in class '%s'", member_name, searched_name),
+                    vim.log.levels.WARN
+                )
+            end)
+        end)
     end)
 end
 
@@ -551,8 +873,9 @@ end
 ---@param current_path table
 ---@param completion_ctx table
 ---@param opts table
+---@param origin_win integer window that was current when the goto started
 ---@return boolean
-local function navigate_to_direct_source_field(current_path, completion_ctx, opts)
+local function navigate_to_direct_source_field(current_path, completion_ctx, opts, origin_win)
     if not completion_ctx or completion_ctx.attribute_type ~= "source" then
         return false
     end
@@ -576,7 +899,7 @@ local function navigate_to_direct_source_field(current_path, completion_ctx, opt
     open_class_member(class_fqn, simple_name, current_path.member, opts, {
         attribute_type = "source",
         is_enum = completion_ctx.is_enum,
-    })
+    }, origin_win)
     return true
 end
 
@@ -758,9 +1081,14 @@ end
 ---@class GoToMapStructOptions
 ---@field is_open_as_floating_win (boolean|nil) open the definition in a float, default - false. Needs
 --- rmagatti/goto-preview installed; without it the definition opens in the current window (one warning).
+
+--- Go to the definition of the `@Mapping` / `@ValueMapping` path segment under the cursor.
+--- The class lookup is asynchronous: the jump is dropped when the current window has changed
+--- before the answer comes.
 ---@param opts GoToMapStructOptions|nil of options
 function M.goto_path_item_definitions(opts)
     opts = opts or {}
+    local origin_win = vim.api.nvim_get_current_win()
     local current_path = get_mapping_path_under_cursor()
     local params = opts.params or get_current_cursor_params()
     local lookup_params = get_lookup_params(params, current_path)
@@ -803,7 +1131,7 @@ function M.goto_path_item_definitions(opts)
         end
     end
 
-    if context_result.ok and navigate_to_direct_source_field(current_path, context_result.value, opts) then
+    if context_result.ok and navigate_to_direct_source_field(current_path, context_result.value, opts, origin_win) then
         return
     end
 
@@ -821,7 +1149,8 @@ function M.goto_path_item_definitions(opts)
             return
         end
 
-        if not result.className then
+        -- The server answers a path that does not resolve with an empty class name.
+        if type(result.className) ~= "string" or result.className == "" then
             vim.notify("[MapStruct] No class information found", vim.log.levels.WARN)
             return
         end
@@ -832,18 +1161,8 @@ function M.goto_path_item_definitions(opts)
         -- Get simple class name for field search (might be inner class)
         local simple_name = result.simpleName or result.className:match("[^%.]+$")
 
-        -- Try to find the file directly in the project first (fast path)
-        --[[ local project_file = find_project_file(class_fqn)
-        if project_file then
-            -- Fast path: Open project file directly
-            vim.cmd.edit(project_file)
-            -- require("goto-preview.lib").open_floating_win("file:///" .. project_file, { 1, 0 })
-            navigate_to_field(simple_name, current_path.member)
-            -- vim.notify("local search")
-        else ]]
-        -- Slow path: Use jdtls to load the class (JAR dependencies, external libs)
-        open_class_member(class_fqn, simple_name, current_path.member, opts, pref)
-        -- end
+        -- Use jdtls to load the class (project sources, JAR dependencies, external libs)
+        open_class_member(class_fqn, simple_name, current_path.member, opts, pref, origin_win)
     end)
 end
 

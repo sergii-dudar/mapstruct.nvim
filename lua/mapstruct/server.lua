@@ -23,7 +23,6 @@ local state = {
     socket_path = nil,
     jar_path = nil,
     is_starting = false,
-    opts = nil, -- Store original options for restart
 }
 
 --- Generate a unique socket path for this Neovim instance.
@@ -117,7 +116,6 @@ function M.start(jar_path, opts, callback)
     state.is_starting = true
     state.jar_path = jar_path
     state.socket_path = generate_socket_path(opts)
-    state.opts = opts -- Store options for restart
 
     if path_exists(state.socket_path) then
         log.debug("Deleting stale socket before start:", state.socket_path)
@@ -208,7 +206,8 @@ function M.start(jar_path, opts, callback)
             log.warn("Server job_id was:", state.server_job_id)
             log.warn("Socket path was:", state.socket_path)
             vim.notify("[MapStruct] Server exited with code " .. exit_code, vim.log.levels.WARN)
-            M.cleanup()
+            -- The reason goes to the pending requests and to a start that still waits for its connect.
+            M.cleanup("Server exited with code " .. exit_code)
         end,
     })
 
@@ -225,7 +224,19 @@ function M.start(jar_path, opts, callback)
 
     -- Connect as soon as the socket appears: ipc_client polls for the file and retries a
     -- refused connect, so no fixed head start is needed (start_connect_delay_ms defaults to 0).
+    -- The callback always runs: ipc_client answers also when the attempt is cancelled (the
+    -- process exited, or a stop came during the start).
+    local job_id = state.server_job_id
     vim.defer_fn(function()
+        if state.server_job_id ~= job_id then
+            -- The process is gone already (it exited, or it was stopped): there is nothing to connect to.
+            log.error("Server process ended before the connect started")
+            if callback then
+                callback(false, "Server process ended during the start")
+            end
+            return
+        end
+
         ipc_client.connect(state.socket_path, function(success, err)
             state.is_starting = false
             if success then
@@ -235,9 +246,16 @@ function M.start(jar_path, opts, callback)
                 return
             end
 
-            -- Never leave a process behind that nobody will talk to.
-            log.error("Could not connect to the server, terminating it:", err)
-            M.terminate()
+            -- Never leave a process behind that nobody will talk to. Only the process of this
+            -- start: when it is gone already, a later start must not lose its own process.
+            log.error("Could not connect to the server:", err)
+            if state.server_job_id == job_id then
+                log.error("Terminating the server process of the failed start")
+                M.terminate()
+            else
+                -- The process exited or was stopped: `err` is the reason of that cleanup.
+                err = "the server process ended during the start (" .. tostring(err) .. ")"
+            end
             if callback then
                 callback(false, err)
             end
@@ -309,38 +327,12 @@ function M.get_job_id()
     return state.server_job_id
 end
 
---- Restart the server.
----@param callback? fun(success: boolean, err?: string)
-function M.restart(callback)
-    log.info("Restarting server...")
-    log.info("Current state - jar_path:", state.jar_path)
-    log.info("Current state - socket_path:", state.socket_path)
-    log.info("Current state - server_job_id:", state.server_job_id)
-    log.info("Stored opts:", vim.inspect(state.opts))
-
-    vim.notify("[MapStruct] Restarting server...", vim.log.levels.INFO)
-    M.stop(function()
-        log.info("Server stopped, waiting before restart")
-        vim.defer_fn(function()
-            if state.jar_path then
-                log.info("Starting server with stored opts")
-                -- Reuse stored options instead of empty table
-                M.start(state.jar_path, state.opts or {}, callback)
-            else
-                log.error("Cannot restart - jar_path is nil")
-                if callback then
-                    callback(false, "jar_path is nil")
-                end
-            end
-        end, 500)
-    end)
-end
-
 --- Cleanup server resources.
-function M.cleanup()
+---@param reason? string why the connection ends: the error of the pending requests (default "Server cleanup")
+function M.cleanup(reason)
     log.info("Cleanup called")
     log.debug("Disconnecting IPC client")
-    ipc_client.disconnect("Server cleanup")
+    ipc_client.disconnect(reason or "Server cleanup")
 
     if state.server_job_id then
         log.debug("Clearing server_job_id:", state.server_job_id)

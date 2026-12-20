@@ -22,18 +22,31 @@ local state = {
     -- by that start's outcome (see ensure_server_running).
     start_in_progress = false,
     start_waiters = {},
+    -- The last failed start, { at = <uv.now()>, err = <string> }: no new start for
+    -- START_RETRY_PAUSE_MS after it (see ensure_server_running). nil after a good start.
+    last_start_failure = nil,
+    -- Why the module is not initialized: the error of the last failed setup(); nil before
+    -- setup() and after a good one.
+    init_error = nil,
     opts = config.get_defaults(),
 }
 
+local uv = vim.uv or vim.loop
+
 local commands_setup = false
 local cleanup_augroup = nil
-local ensure_initialized
 local ensure_server_running
 
--- Polling for a start initiated outside this module (server.restart): it settles when the
--- connect attempt succeeds or times out, so the bound only guards against a stuck start.
-local EXTERNAL_START_POLL_MS = 200
-local EXTERNAL_START_MAX_POLLS = 50
+local NOT_INITIALIZED = "MapStruct is not initialized: call setup() with jar_path"
+
+-- After a failed start, requests get its error for this time instead of a new start: a cause
+-- that does not go away by itself (wrong Java version, broken jar) must not start a Java
+-- process for each completion request. :MapStructRestart and :MapStructServerStart ignore it.
+local START_RETRY_PAUSE_MS = 10000
+
+-- The "jdtls is not ready" notification shows one time in this interval, not for each request.
+local JDTLS_NOT_READY_NOTIFY_INTERVAL_MS = 10000
+local last_jdtls_not_ready_notify = nil
 
 --- Set log level for all MapStruct modules.
 ---@param level string|number
@@ -81,12 +94,15 @@ local function setup_commands()
     end, { desc = "Show MapStruct server status", force = true })
 
     vim.api.nvim_create_user_command("MapStructRestart", function()
-        M.restart(function(success)
+        M.restart(function(success, err)
             if success then
                 log.info("Server restarted successfully")
                 vim.notify("[MapStruct] Server restarted successfully", vim.log.levels.INFO)
             else
-                vim.notify("[MapStruct] Failed to restart server", vim.log.levels.ERROR)
+                vim.notify(
+                    "[MapStruct] Failed to restart server" .. (err and (": " .. err) or ""),
+                    vim.log.levels.ERROR
+                )
             end
         end)
     end, { desc = "Restart MapStruct server", force = true })
@@ -110,20 +126,18 @@ local function setup_commands()
     end, { desc = "Ping MapStruct server", force = true })
 
     vim.api.nvim_create_user_command("MapStructServerStart", function()
-        ensure_initialized()
         if not state.initialized then
-            vim.notify("[MapStruct] Module failed to initialize", vim.log.levels.ERROR)
+            vim.notify("[MapStruct] " .. (state.init_error or NOT_INITIALIZED), vim.log.levels.ERROR)
             return
         end
 
-        ensure_server_running(function(success, err)
+        -- A failed start shows its own notification (ensure_server_running): none here.
+        ensure_server_running(function(success)
             if success then
                 log.info("Server started successfully")
                 vim.notify("[MapStruct] Server started successfully", vim.log.levels.INFO)
-            else
-                vim.notify("[MapStruct] Failed to start server: " .. (err or "unknown error"), vim.log.levels.ERROR)
             end
-        end)
+        end, true)
     end, { desc = "Start MapStruct server", force = true })
 end
 
@@ -154,14 +168,16 @@ function M.setup(opts)
 
     -- Validate jar_path
     if not opts.jar_path then
-        vim.notify("[MapStruct] jar_path is required in setup", vim.log.levels.ERROR)
+        state.init_error = "jar_path is required in setup"
+        vim.notify("[MapStruct] " .. state.init_error, vim.log.levels.ERROR)
         return false
     end
 
     -- Ensure jar exists
     local jar_path = vim.fn.expand(opts.jar_path)
     if vim.fn.filereadable(jar_path) ~= 1 then
-        vim.notify("[MapStruct] jar_path not found: " .. jar_path, vim.log.levels.ERROR)
+        state.init_error = "jar_path not found: " .. jar_path
+        vim.notify("[MapStruct] " .. state.init_error, vim.log.levels.ERROR)
         return false
     end
 
@@ -170,6 +186,8 @@ function M.setup(opts)
     state.use_jdtls_classpath = opts.use_jdtls_classpath ~= false -- default true
     state.opts = opts
     state.initialized = true
+    state.init_error = nil
+    state.last_start_failure = nil -- new options: the next request can start the server again
     ipc_client.configure(opts)
 
     -- Set log level if specified
@@ -189,15 +207,9 @@ function M.setup(opts)
     return true
 end
 
---- Auto-initialize with defaults if not already initialized.
-ensure_initialized = function()
-    if not state.initialized then
-        log.info("Auto-initializing MapStruct module with default options")
-        M.setup()
-    end
-end
-
 --- Check if module is initialized.
+--- The module does not initialize itself: `jar_path` has no default, so only the user's
+--- `setup()` can do it. A request before that gets `state.init_error` or NOT_INITIALIZED.
 ---@return boolean
 function M.is_initialized()
     return state.initialized
@@ -207,11 +219,15 @@ end
 --- Callers arriving while a start is in flight are queued and answered together by that
 --- start's outcome, so a burst of completion requests can neither spawn a second process
 --- nor misreport a start that is merely still connecting as a failure.
+--- Every start ends: its outcome resets the state and answers all waiters, also when the Java
+--- process exits during the start, when a stop comes during the start, and when the start
+--- itself raises an error. After a failed start, requests get its error for
+--- START_RETRY_PAUSE_MS instead of a new start.
 ---@param callback fun(success: boolean, err?: string)
----@param external_start_polls? integer internal: polls spent waiting on an external start
-ensure_server_running = function(callback, external_start_polls)
+---@param force? boolean start now, also inside the pause after a failed start (the user's commands)
+ensure_server_running = function(callback, force)
     if not state.initialized or not state.jar_path then
-        callback(false, "MapStruct module is not initialized (jar_path missing?)")
+        callback(false, state.init_error or NOT_INITIALIZED)
         return
     end
 
@@ -226,18 +242,10 @@ ensure_server_running = function(callback, external_start_polls)
         return
     end
 
-    if server.get_status().starting then
-        -- A start initiated outside this module (server.restart) is in flight; re-evaluate
-        -- once it settles, but never poll forever.
-        external_start_polls = (external_start_polls or 0) + 1
-        if external_start_polls > EXTERNAL_START_MAX_POLLS then
-            log.error("Server start did not settle after", external_start_polls * EXTERNAL_START_POLL_MS, "ms")
-            callback(false, "Server start did not settle")
-            return
-        end
-        vim.defer_fn(function()
-            ensure_server_running(callback, external_start_polls)
-        end, EXTERNAL_START_POLL_MS)
+    local failure = state.last_start_failure
+    if not force and failure and uv.now() - failure.at < START_RETRY_PAUSE_MS then
+        log.debug("Server start failed a moment ago - no new start yet:", failure.err)
+        callback(false, failure.err)
         return
     end
 
@@ -258,36 +266,96 @@ ensure_server_running = function(callback, external_start_polls)
     state.start_in_progress = true
     state.start_waiters = { callback }
 
-    spinner.start("🚀 " .. "Starting MapStruct Server...")
-    server.start(state.jar_path, state.opts, function(success, err)
+    local finished = false
+
+    --- End this start: reset the state, stop the spinner and answer every waiter. Runs one time.
+    ---@param success boolean
+    ---@param err? string
+    local function finish_start(success, err)
+        if finished then
+            return
+        end
+        finished = true
+
         state.start_in_progress = false
         local waiters = state.start_waiters
         state.start_waiters = {}
 
         if success then
+            state.last_start_failure = nil
             log.info("Server started successfully")
         else
+            err = err or "unknown error"
+            state.last_start_failure = { at = uv.now(), err = err }
             log.error("Failed to start server:", err)
-            vim.notify("[MapStruct] Failed to start server: " .. (err or "unknown error"), vim.log.levels.ERROR)
+            vim.notify(
+                "[MapStruct] Failed to start server: " .. err .. " (see :checkhealth mapstruct)",
+                vim.log.levels.ERROR
+            )
         end
-        spinner.stop(success, success and "MapStruct started" or "MapStruct failed to start")
+        -- The spinner itself can be the part that failed: it must not stop the answers.
+        pcall(spinner.stop, success, success and "MapStruct started" or "MapStruct failed to start")
 
         for _, waiter in ipairs(waiters) do
-            waiter(success, err)
+            local ok, waiter_err = pcall(waiter, success, err)
+            if not ok then
+                log.error("A caller that waited for the server start failed:", waiter_err)
+            end
         end
+    end
+
+    -- An error raised here (spinner, classpath lookup, job start) must end the start like a
+    -- failed connect does. Without this, start_in_progress would stay set and every later
+    -- caller would wait forever.
+    local ok, start_err = pcall(function()
+        spinner.start("🚀 " .. "Starting MapStruct Server...")
+        server.start(state.jar_path, state.opts, finish_start)
     end)
+    if not ok then
+        -- Whatever the failed start left behind (a process without a connect in progress).
+        pcall(server.terminate)
+        finish_start(false, "error in the server start: " .. tostring(start_err))
+    end
+end
+
+--- Whether an IPC error means that the connection to the server is gone.
+---@param err any
+---@return boolean
+local function is_connection_lost(err)
+    return type(err) == "string"
+        and (
+            err == "Not connected"
+            or err == "timeout"
+            or err == "Server cleanup"
+            or err == "Server disconnected"
+            or err:match("^Server exited") ~= nil
+            or err:match("^Socket read error") ~= nil
+            or err:match("^Heartbeat failed") ~= nil
+        )
 end
 
 --- Run an IPC request after starting the server, retrying once after connection loss.
+--- The callback gets the reason "server_unavailable" when the server does not run and could
+--- not be started: the start has shown its own notification then.
 ---@param method string
 ---@param request_params table
----@param callback fun(result?: table, err?: string)
-local function make_ipc_request(method, request_params, callback)
+---@param callback fun(result?: table, err?: string, reason?: string)
+---@param is_cancelled? fun(): boolean the caller dropped this request: send nothing, call nothing
+local function make_ipc_request(method, request_params, callback, is_cancelled)
+    ---@return boolean
+    local function cancelled()
+        return is_cancelled ~= nil and is_cancelled() == true
+    end
+
     -- Ensure server is running
-    ensure_server_running(function(running)
+    ensure_server_running(function(running, start_err)
+        if cancelled() then
+            return
+        end
+
         if not running then
-            log.error("Server is not running - cannot make request")
-            callback(nil, "Server is not running")
+            log.error("Server is not running - cannot make request:", start_err)
+            callback(nil, "Server is not running: " .. (start_err or "unknown error"), "server_unavailable")
             return
         end
 
@@ -302,17 +370,7 @@ local function make_ipc_request(method, request_params, callback)
                 log.warn("Request failed:", err)
 
                 -- If request failed, try to reconnect and retry once
-                local connection_lost = type(err) == "string"
-                    and (
-                        err == "Not connected"
-                        or err == "timeout"
-                        or err == "Server cleanup"
-                        or err == "Server disconnected"
-                        or err:match("^Socket read error")
-                        or err:match("^Heartbeat failed")
-                    )
-
-                if connection_lost then
+                if is_connection_lost(err) then
                     log.info("Connection lost, attempting to restart server...")
 
                     -- Kill the process we were talking to (it may still be alive, e.g. after a
@@ -327,7 +385,11 @@ local function make_ipc_request(method, request_params, callback)
                         log.info("Cleared classpath cache for server restart")
                     end
 
-                    ensure_server_running(function(retry_running)
+                    ensure_server_running(function(retry_running, retry_start_err)
+                        if cancelled() then
+                            return
+                        end
+
                         if retry_running then
                             log.info("Server restarted, retrying request...")
                             ipc_client.request(method, request_params, function(retry_result, retry_err)
@@ -340,8 +402,12 @@ local function make_ipc_request(method, request_params, callback)
                                 callback(retry_result, nil)
                             end)
                         else
-                            log.error("Failed to restart server")
-                            callback(nil, "Failed to restart server")
+                            log.error("Failed to restart server:", retry_start_err)
+                            callback(
+                                nil,
+                                "Failed to restart server: " .. (retry_start_err or "unknown error"),
+                                "server_unavailable"
+                            )
                         end
                     end)
                     return
@@ -465,14 +531,15 @@ local function prepare_source_request_for_path(sources, path_expression)
 end
 
 --- Get completions for MapStruct @Mapping annotations.
+--- The callback gets a third value, `reason`, when there is no result for an expected cause:
+--- the `reason` of the context (for example "not_in_string", "not_in_mapping",
+--- "jdtls_not_ready"), "not_initialized", or "server_unavailable" (the server does not run
+--- and could not start). It is nil for a real failure, for example "Error exploring path".
 ---@param params? { bufnr?: integer, row?: integer, col?: integer, path_expression?: string, cancel_token?: { cancelled: boolean } }
----@param callback fun(result?: table, err?: string)
+---@param callback fun(result?: table, err?: string, reason?: string)
 function M.get_completions(params, callback)
-    -- Auto-initialize if needed
-    ensure_initialized()
-
     if not state.initialized then
-        callback(nil, "MapStruct module failed to initialize")
+        callback(nil, state.init_error or NOT_INITIALIZED, "not_initialized")
         return
     end
 
@@ -491,9 +558,9 @@ function M.get_completions(params, callback)
     end
 
     -- Extract completion context using Treesitter. Runs off the main loop: the
-    -- resolver may warm caches (type source paths, wildcard FQN verification,
-    -- javap) asynchronously before it can answer, and blocking here would advance
-    -- blink's context id and strand its loading menu.
+    -- resolver may warm its cache (wildcard FQN verification with jdtls) asynchronously
+    -- before it can answer, and blocking here would advance blink's context id and
+    -- strand its loading menu.
     local function on_context(completion_ctx_result)
         if cancelled() then
             return
@@ -503,12 +570,20 @@ function M.get_completions(params, callback)
             -- Not in a valid MapStruct context
             local msg = completion_ctx_result.message or "Not in a valid MapStruct @Mapping context"
 
-            -- Only show notification for jdtls_not_ready, others are expected (cursor not in right place)
+            -- Only show notification for jdtls_not_ready, others are expected (cursor not in right place).
+            -- One time in an interval: while jdtls loads, each key in a mapping string comes here.
             if completion_ctx_result.reason == "jdtls_not_ready" then
-                vim.notify("[MapStruct] " .. msg, vim.log.levels.WARN)
+                local now = uv.now()
+                if
+                    not last_jdtls_not_ready_notify
+                    or now - last_jdtls_not_ready_notify >= JDTLS_NOT_READY_NOTIFY_INTERVAL_MS
+                then
+                    last_jdtls_not_ready_notify = now
+                    vim.notify("[MapStruct] " .. msg, vim.log.levels.WARN)
+                end
             end
 
-            callback(nil, msg)
+            callback(nil, msg, completion_ctx_result.reason)
             return
         end
 
@@ -521,9 +596,10 @@ function M.get_completions(params, callback)
         -- Build request based on attribute type
         local request_params
         if completion_ctx.attribute_type == "target" then
-            -- Target: navigate directly into the target class fields
+            -- Target: navigate directly into the target class fields. The type arguments are
+            -- erased as for the sources: the server loads the class by this name.
             request_params = {
-                sources = { { name = "$target", type = completion_ctx.class_name } },
+                sources = { { name = "$target", type = erase_type_arguments(completion_ctx.class_name) } },
                 pathExpression = path_expression,
                 isEnum = completion_ctx.is_enum or false,
             }
@@ -538,15 +614,17 @@ function M.get_completions(params, callback)
             }
         end
 
-        -- Make request using base request logic with retry on compilation errors
-        local max_retries = state.opts.path_retry_max_attempts
+        -- Make request using base request logic with retry on compilation errors:
+        -- `path_retry_max_attempts` requests in total, with a delay that doubles between them.
+        local max_attempts = state.opts.path_retry_max_attempts
         local retry_delay_ms = state.opts.path_retry_initial_delay_ms
         local attempt = 0
 
+        --- Send the request; on "Error exploring path" send it again after a delay, up to `max_attempts`.
         local function make_request_with_retry()
             attempt = attempt + 1
 
-            make_ipc_request("explore_path", request_params, function(result, err)
+            make_ipc_request("explore_path", request_params, function(result, err, reason)
                 -- Request superseded or menu closed: drop the response, do not retry.
                 if cancelled() then
                     log.debug("Path exploration cancelled, dropping response (attempt", attempt, ")")
@@ -562,12 +640,12 @@ function M.get_completions(params, callback)
 
                 -- Check if this is a compilation/classpath error that might resolve with a retry
                 if err and type(err) == "string" and err:match("Error exploring path") then
-                    if attempt <= max_retries then
+                    if attempt < max_attempts then
                         log.warn(
                             string.format(
                                 "Path exploration failed (attempt %d/%d), retrying in %dms: %s",
                                 attempt,
-                                max_retries,
+                                max_attempts,
                                 retry_delay_ms,
                                 err
                             )
@@ -585,25 +663,26 @@ function M.get_completions(params, callback)
                         -- Increase delay for next retry (exponential backoff)
                         retry_delay_ms = retry_delay_ms * 2
                     else
-                        -- Max retries exceeded, return the error
-                        log.error(string.format("Path exploration failed after %d attempts: %s", max_retries, err))
+                        -- All attempts used, return the error
+                        log.error(string.format("Path exploration failed after %d attempts: %s", attempt, err))
                         vim.notify("[MapStruct] " .. err, vim.log.levels.ERROR)
                         callback(result, err)
                     end
                 else
-                    -- Other error, don't retry
-                    if err then
+                    -- Other error, don't retry. A server that does not run has shown its own
+                    -- notification at the failed start: none for each request here.
+                    if err and reason ~= "server_unavailable" then
                         vim.notify("[MapStruct] " .. err, vim.log.levels.ERROR)
                     end
-                    callback(result, err)
+                    callback(result, err, reason)
                 end
-            end)
+            end, cancelled)
         end
 
         make_request_with_retry()
     end
 
-    context.get_completion_context_async(bufnr, row, col, on_context)
+    context.get_completion_context_async(bufnr, row, col, on_context, { is_cancelled = cancelled })
 end
 
 --- Resolve source and target root types for the mapper method at a position.
@@ -628,9 +707,8 @@ end
 ---@param params { sources: table[], path_expression: string }
 ---@param callback fun(result?: { className: string, simpleName: string, packageName: string }, err?: string)
 function M.resolve_path_type(params, callback)
-    ensure_initialized()
     if not state.initialized then
-        callback(nil, "MapStruct module failed to initialize")
+        callback(nil, state.init_error or NOT_INITIALIZED)
         return
     end
 
@@ -666,10 +744,8 @@ end
 ---@param params? { typeName?: string }
 ---@param callback fun(result?: table, err?: string)
 function M.explore_type_source(params, callback)
-    ensure_initialized()
-
     if not state.initialized then
-        callback(nil, "MapStruct module failed to initialize")
+        callback(nil, state.init_error or NOT_INITIALIZED)
         return
     end
 
@@ -727,12 +803,11 @@ function M.restart(callback)
     vim.notify("[MapStruct] Restarting server...", vim.log.levels.INFO)
     server.stop(function()
         vim.defer_fn(function()
-            ensure_initialized()
             ensure_server_running(function(success, err)
                 if callback then
                     callback(success, err)
                 end
-            end)
+            end, true)
         end, 500)
     end)
 end
@@ -798,12 +873,14 @@ function M.is_mapper_file(bufnr)
     local name = vim.api.nvim_buf_get_name(bufnr)
 
     -- jdtls library buffers use a jdt:// URI whose tail ends in ".class" (so the plain
-    -- ".java$" check below fails). The real source type name still appears earlier in the
-    -- URI as "<Type>.java", so match against that extracted type name. This makes mapper
+    -- ".java$" check below fails). The type name is the last segment of the path part, before
+    -- the query: "<Type>.java" with attached sources, "<Type>.class" without. This makes mapper
     -- navigation work inside decompiled/attached library sources, e.g.
-    -- jdt://contents/.../SomeMapper.java?=...SomeMapper.class
+    -- jdt://contents/lib-1.0.jar/com.acme.mapper/SomeMapper.java?=project/...SomeMapper.class
+    -- Only that segment is read: a jar or package name can also contain ".java".
     if vim.startswith(name, "jdt://") then
-        local type_name = name:match("([%w_%$]+)%.java") or name:match("([%w_%$]+)%.class")
+        local path = name:match("^[^?]*")
+        local type_name = path:match("([%w_%$]+)%.java$") or path:match("([%w_%$]+)%.class$")
         if not type_name then
             return false
         end
@@ -811,7 +888,6 @@ function M.is_mapper_file(bufnr)
     end
 
     local filename = vim.fn.fnamemodify(name, ":t")
-    -- return filename:match("Mapper%.java$") ~= nil or filename:match("Builder%.java$") ~= nil
     local class_name = filename:match("^(.+)%.java$")
     return class_name ~= nil and matches_mapper_file_patterns(class_name)
 end

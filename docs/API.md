@@ -26,9 +26,9 @@ User types in @Mapping annotation
          ↓
 ┌────────────────────────────────────────────────────────────┐
 │ 2. Type Resolution (context.lua) - with caching           │
-│    • Type Source Cache: typeName → JAR path(5min|renew)   │
-│    • Method Params Cache: signature → types (5min|renew)  │
-│    • Uses javap only on cache miss                        │
+│    • Types from the imports of the mapper file            │
+│    • jdtls verifies wildcard imports (cache, 5min|renew)  │
+│    • Method Params Cache: file + imports + signature      │
 │    • Auto-cleanup every 60s                               │
 └────────────────────────────────────────────────────────────┘
          ↓
@@ -64,9 +64,9 @@ User types in @Mapping annotation
 **context.lua** - Fast context analysis
 
 - Treesitter AST parsing (~1-5ms)
-- Type source cache (5min) - avoids IPC calls
-- Method parameters cache (5min) - avoids javap calls
-- javap integration for fully qualified types
+- Type resolution from the imports of the mapper file; jdtls verifies wildcard imports
+- Method parameters cache (5min), for each file, its imports and the method signature
+- Verified type name cache (5min) - avoids jdtls requests
 
 **server.lua** - Server lifecycle
 
@@ -93,6 +93,7 @@ User types in @Mapping annotation
 :MapStructRestart     - Restart server
 :MapStructStop        - Stop server
 :MapStructPing        - Check connectivity
+:checkhealth mapstruct - Check the plugins, the options, Java, jdtls and the server
 ```
 
 ## Initialization
@@ -124,15 +125,16 @@ mapstruct.setup({
 
 **Returns:** `boolean` - success status
 
-### Auto-Initialization
+### No Auto-Initialization
 
-If you don't call `setup()`, the first call to `get_completions()` runs `setup()` with the default options.
-There is no default `jar_path`, so this shows the error "jar_path is required in setup" and returns no
-completions. Call `setup()` with `jar_path` first.
+The module does not initialize itself, because `jar_path` has no default. Until `setup()` succeeds,
+`get_completions()` answers with an error text and the reason `"not_initialized"`, and it shows no notification.
+The error text is the error of the failed `setup()` (for example `"jar_path not found: <path>"`), or
+`"MapStruct is not initialized: call setup() with jar_path"` when `setup()` did not run.
 
 ### User Commands
 
-User commands (`:MapStructStatus`, `:MapStructRestart`, `:MapStructStop`, `:MapStructPing`, `:MapStructServerStart`) are **automatically created** when `setup()` succeeds.
+User commands (`:MapStructStatus`, `:MapStructRestart`, `:MapStructStop`, `:MapStructPing`, `:MapStructServerStart`) are **automatically created** when the module loads.
 
 ## Core Functions
 
@@ -145,9 +147,9 @@ mapstruct.get_completions({
     bufnr = 0,                           -- Optional: buffer number
     row = 10,                            -- Optional: 0-indexed row
     col = 20,                            -- Optional: 0-indexed column
-}, function(result, error)
+}, function(result, error, reason)
     if error then
-        print("Error:", error)
+        print("Error:", error, reason)
         return
     end
 
@@ -167,6 +169,62 @@ end)
 ```
 
 **Field kinds:** `FIELD`, `GETTER`, `SETTER`, `PARAMETER`
+
+**Reason:** when there is no result for an expected cause, the callback gets a third value:
+
+- a context reason: `"not_java_file"`, `"not_in_string"`, `"not_in_mapping"`, `"jdtls_not_ready"`,
+  `"invalid_path"`, `"invalid_context"`
+- `"not_initialized"`: `setup()` did not succeed
+- `"server_unavailable"`: the server does not run and could not start
+
+It is `nil` for a real failure, for example `"Error exploring path: ..."`. For that error the request is sent
+up to `path_retry_max_attempts` (3) times, with a delay that doubles from `path_retry_initial_delay_ms` (250 ms).
+
+`params.cancel_token` is an optional table `{ cancelled = false }`. Set `cancelled = true` to drop the request:
+the callback is then not called, and no more requests go to the server.
+
+### `get_method_types(params, callback)`
+
+Get the source parameters and the target type of the mapper method at a position.
+
+```lua
+mapstruct.get_method_types({ bufnr = 0, row = 10, col = 20 }, function(result, error)
+    -- result.method_name = "toDto"
+    -- result.sources = { { name = "user", type = "com.example.User" } }
+    -- result.target_type = "com.example.UserDTO"
+end)
+```
+
+### `resolve_path_type(params, callback)`
+
+Get the Java type that a property path reaches. The error is set when the path does not resolve.
+
+```lua
+mapstruct.resolve_path_type({
+    sources = { { name = "user", type = "com.example.User" } },
+    path_expression = "user.address",
+}, function(result, error)
+    -- result.className = "com.example.Address"
+end)
+```
+
+### `explore_type_source(params, callback)`
+
+Ask the server where a type comes from (a jar or a folder of the classpath).
+
+```lua
+mapstruct.explore_type_source({ typeName = "com.example.User" }, function(result, error) end)
+```
+
+### `can_goto_path_definition(params)` and `goto_path_definition(opts)`
+
+Go to the definition of the path segment under the cursor. See [PATH_GOTO.md](PATH_GOTO.md).
+
+```lua
+if mapstruct.can_goto_path_definition() then
+    mapstruct.goto_path_definition({ is_open_as_floating_win = false })
+end
+```
 
 ### `get_context(params)`
 
@@ -218,11 +276,11 @@ print("jdtls ready:", status.jdtls_ready)
 Restart the Java IPC server.
 
 ```lua
-mapstruct.restart(function(success)
+mapstruct.restart(function(success, err)
     if success then
         print("Server restarted")
     else
-        print("Restart failed")
+        print("Restart failed:", err)
     end
 end)
 ```
@@ -362,7 +420,7 @@ end, { desc = "MapStruct: Get completions" })
 
 ## Error Handling
 
-All async functions use error-first callbacks:
+All async functions use error-first callbacks. `get_completions` adds a third value, `reason` (see above):
 
 ```lua
 callback(result, error)
@@ -370,9 +428,11 @@ callback(result, error)
 
 Common errors:
 
-- `"MapStruct module not initialized"` - Call `setup()` first
+- `"MapStruct is not initialized: call setup() with jar_path"` - Call `setup()` first
+- `"jar_path not found: <path>"` - The jar of the failed `setup()`
 - `"Not in a valid MapStruct @Mapping context"` - Cursor not in annotation
-- `"Server is not running"` - Server failed to start or crashed
+- `"Server is not running: <cause>"` - The server failed to start. After a failed start there is no new start
+  for 10 s; `:MapStructRestart` and `:MapStructServerStart` start at once
 - `"Not connected"` - IPC connection lost
 - `"timeout"` - Request took too long
 

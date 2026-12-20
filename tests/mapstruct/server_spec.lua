@@ -28,18 +28,39 @@ describe("mapstruct.server", function()
             set_log_level = noop,
         })
 
-        ipc = { connect_calls = 0, disconnect_calls = 0, connected = false, connect_succeeds = true }
+        ipc = {
+            connect_calls = 0,
+            disconnect_calls = 0,
+            connected = false,
+            connect_succeeds = true,
+            hold_connect = false, -- true: the connect waits, and only disconnect() answers it
+            pending_connect = nil,
+            scheduled = {}, -- answers that the real client gives on a later tick
+        }
         ipc.connect = function(_, callback)
             ipc.connect_calls = ipc.connect_calls + 1
+            if ipc.hold_connect then
+                ipc.pending_connect = callback
+                return true
+            end
             ipc.connected = ipc.connect_succeeds
             if callback then
                 callback(ipc.connect_succeeds, ipc.connect_succeeds and nil or "Could not connect")
             end
             return true
         end
-        ipc.disconnect = function()
+        ipc.disconnect = function(reason)
             ipc.disconnect_calls = ipc.disconnect_calls + 1
+            ipc.disconnect_reason = reason
             ipc.connected = false
+            -- As the real client: a connect in progress gets its failure, on a later tick.
+            local pending = ipc.pending_connect
+            ipc.pending_connect = nil
+            if pending then
+                table.insert(ipc.scheduled, function()
+                    pending(false, reason)
+                end)
+            end
         end
         ipc.is_connected = function()
             return ipc.connected
@@ -161,6 +182,72 @@ describe("mapstruct.server", function()
         assert.are.same({ { job_id = job, tracked = nil } }, jobs.stopped)
         assert.is_false(server.is_running())
         assert.is_false(server.get_status().starting)
+    end)
+
+    it("reports a failed start when the process exits before the connect is done", function()
+        -- given: a start whose connect still waits for the socket
+        ipc.hold_connect = true
+        local outcome = nil
+        server.start("/jar", {}, function(success, err)
+            outcome = { success = success, err = err }
+        end)
+        local job = jobs.next_id
+        table.remove(deferred, 1).fn()
+        assert.is_nil(outcome)
+
+        -- when: the Java process exits (for example with a Java version that is too old)
+        jobs.started[job].opts.on_exit(job, 1, "exit")
+        for _, answer in ipairs(ipc.scheduled) do
+            answer()
+        end
+
+        -- then: the caller gets the failure with its cause, and there is no process to stop
+        assert.is_false(outcome.success)
+        assert.are.equal("the server process ended during the start (Server exited with code 1)", outcome.err)
+        assert.are.equal("Server exited with code 1", ipc.disconnect_reason)
+        assert.are.same({}, jobs.stopped)
+        assert.is_false(server.is_running())
+        assert.is_false(server.get_status().starting)
+    end)
+
+    it("reports a failed start when the process is gone before the connect starts", function()
+        -- given
+        local outcome = nil
+        server.start("/jar", {}, function(success, err)
+            outcome = { success = success, err = err }
+        end)
+        local job = jobs.next_id
+
+        -- when: the process exits before the deferred connect step runs
+        jobs.started[job].opts.on_exit(job, 1, "exit")
+        table.remove(deferred, 1).fn()
+
+        -- then: no connect attempt to a socket that will never come
+        assert.is_false(outcome.success)
+        assert.are.equal("Server process ended during the start", outcome.err)
+        assert.are.equal(0, ipc.connect_calls)
+    end)
+
+    it("reports a failed start when a stop comes during the start", function()
+        -- given: a start whose connect still waits
+        ipc.hold_connect = true
+        local outcome = nil
+        server.start("/jar", {}, function(success, err)
+            outcome = { success = success, err = err }
+        end)
+        local job = jobs.next_id
+        table.remove(deferred, 1).fn()
+
+        -- when
+        server.terminate()
+        for _, answer in ipairs(ipc.scheduled) do
+            answer()
+        end
+
+        -- then: the start ends, and the process was stopped one time only
+        assert.is_false(outcome.success)
+        assert.matches("ended during the start", outcome.err)
+        assert.are.same({ { job_id = job, tracked = nil } }, jobs.stopped)
     end)
 
     it("stop only force-stops the job it was asked to stop", function()

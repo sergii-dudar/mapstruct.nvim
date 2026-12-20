@@ -142,7 +142,7 @@ Get MapStruct completions at cursor position.
 - `params.bufnr` (number, default: current buffer): Buffer number
 - `params.row` (number, default: cursor row): 0-indexed row
 - `params.col` (number, default: cursor col): 0-indexed column
-- `callback(result, error)`: Callback function
+- `callback(result, error, reason)`: Callback function
 
 **Callback parameters:**
 
@@ -152,6 +152,8 @@ Get MapStruct completions at cursor position.
 - `result.simpleName`: Simple class name
 - `result.packageName`: Package name
 - `error`: Error message or nil
+- `reason`: why there is no result for an expected cause (for example `"not_in_mapping"`,
+  `"jdtls_not_ready"`, `"server_unavailable"`), or nil. See [API.md](API.md)
 
 ### `get_context(params)`
 
@@ -248,7 +250,7 @@ Set log level for all MapStruct modules.
 The module is designed with clear separation of concerns:
 
 1. **init.lua**: Public API, coordinates all components
-2. **context.lua**: Treesitter parsing, javap integration for type resolution
+2. **context.lua**: Treesitter parsing, type resolution with the imports of the file and jdtls
 3. **server.lua**: Java process management, classpath building
 4. **ipc_client.lua**: Low-level IPC communication, connection management
 

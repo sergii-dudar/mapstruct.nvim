@@ -88,4 +88,16 @@ describe("mapstruct.is_mapper_file", function()
         assert.is_true(mapstruct.is_mapper_file(buffer(mapper)))
         assert.is_false(mapstruct.is_mapper_file(buffer(builder)))
     end)
+
+    it("reads the type of a jdt:// buffer from the last path segment only", function()
+        -- given: the form of a real jdtls name; the jar and the package also contain ".java"
+        local mapper = "jdt://contents/acme.javalib-1.0.jar/com.acme.java.lib/UserMapper.class"
+            .. "?=proj/%5C/m2%5C/acme.javalib-1.0.jar=/maven.pomderived=/true=/%3Ccom.acme.java.lib%28UserMapper.class"
+        local not_a_mapper = "jdt://contents/Mapper.java.jar/com.acme.Mapper.java.x/User.java"
+            .. "?=proj/%3Ccom.acme.Mapper.java.x%28User.class"
+
+        -- then
+        assert.is_true(mapstruct.is_mapper_file(buffer(mapper)))
+        assert.is_false(mapstruct.is_mapper_file(buffer(not_a_mapper)))
+    end)
 end)

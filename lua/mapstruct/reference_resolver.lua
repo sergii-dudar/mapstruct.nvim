@@ -14,7 +14,9 @@
 --     from the mapping method: `dto.firstProductName( helper( person ) )`.
 --   • Helpers may call helpers (nested-target builders), so caller-resolution recurses.
 --   • The sink (the target being written) pins the exact `@Mapping`: builder
---     `x.firstProductName(`, JavaBean `x.setName(`, or field `x.iban = `.
+--     `x.firstProductName(`, JavaBean `x.setName(`, field `x.iban = `, or — for a
+--     constructor / record target — the local variable `firstName = …;` that MapStruct
+--     names after the target property and passes to `new Target( firstName, … )`.
 --   • `@ValueMapping` (enum) compiles to a `switch` whose arms are `case NEW: … =
 --     Type.PENDING;`; the enum constant under the cursor keys the `@ValueMapping` instead
 --     of a setter sink.
@@ -23,6 +25,18 @@
 -- method(s) and pick, at each, the target-setter "sink" (or the enum constant for
 -- @ValueMapping). Matching the interface `@Mapping` by its *target* (not source path) is
 -- what makes `gr` type-precise.
+--
+-- Known limits (the reference stays in the picker as a native one; only its `@Mapping`
+-- line is not added):
+--   • Collection / map / array copy: `List<X> list = src.getXs();` feeds the setter two
+--     lines below through the local `list`. The reference sits on the declaration, which
+--     has no sink, and the local is not followed to its setter.
+--   • A constructor local that MapStruct had to rename (`name1` after a clash with another
+--     variable) no longer equals the target property.
+--   • The `default:` arm of an enum switch (the target of an `ANY_REMAINING` /
+--     `ANY_UNMAPPED` source) is not a `case` line, so its constant is not matched.
+--   • Mappings taken over with `@InheritConfiguration` / `@InheritInverseConfiguration`
+--     are declared on another method; only the annotations of the method itself are read.
 --
 -- All functions are exposed for headless unit testing against real generated files.
 
@@ -172,9 +186,24 @@ function M.bean_property(ident)
     return rest:sub(1, 1):lower() .. rest:sub(2)
 end
 
+--- Local variable that a statement `ident = …;` assigns (single `=`, not `==`, no type in front, so a
+--- declaration `Type ident = …` is not one), or nil. MapStruct writes this shape for a constructor /
+--- record target: every constructor argument is first assigned to a local variable that it names after
+--- the target property (`firstName = person.getFirst();` … `new PersonDto( firstName, … )`).
+---@param trimmed string statement without its leading whitespace
+---@return string|nil
+local function assigned_local(trimmed)
+    local ident = trimmed:match("^([%w_]+)%s*=%s*[^=]")
+    if ident and not KEYWORDS[ident] then
+        return ident
+    end
+    return nil
+end
+
 --- Target property written by a sink statement, or nil if the line is not a sink.
---- Recognises `builderVar.prop( … )`, `builderVar.setProp( … )` and `builderVar.field = …`
---- (single `=`, not `==`). The leftmost `var.member` on the statement is the sink; any
+--- Recognises `builderVar.prop( … )`, `builderVar.setProp( … )`, `builderVar.field = …`
+--- (single `=`, not `==`) and the constructor-target local `prop = …` (see assigned_local).
+--- The leftmost `var.member` (or the assigned local) on the statement is the sink; any
 --- getter chain / helper call sits to its right.
 ---@param line string
 ---@return string|nil
@@ -184,7 +213,10 @@ function M.extract_sink_property(line)
     if not var then
         var, prop = trimmed:match("^([%w_]+)%.([%w_]+)%s*=%s*[^=]")
     end
-    if not var or not prop or KEYWORDS[var] then
+    if not var then
+        return assigned_local(trimmed)
+    end
+    if not prop or KEYWORDS[var] then
         return nil
     end
     return M.bean_property(prop)
@@ -198,16 +230,19 @@ end
 --- a `gr` from the source-type member lands on `src.getIban()` (a source read → highlight
 --- `source`), while one from the target-type member lands on `dto.setIban(…)` (the sink →
 --- highlight `target`). The reference column decides: at/left-of the sink member ⇒ target,
---- strictly to its right ⇒ source. Returns nil when the line has no leading `var.member`
---- sink (builder/field-assign edge shapes), so the caller keeps its left-to-right default.
+--- strictly to its right ⇒ source. A constructor-target line `prop = src.getX();` writes a
+--- local variable, which no reference can point at, so every reference on it is a source
+--- read. Returns nil when the line has neither shape, so the caller keeps its left-to-right
+--- default.
 ---@param line string reference line (untrimmed)
 ---@param col integer 0-indexed reference column
 ---@return "source"|"target"|nil
 function M.reference_side(line, col)
     local lead = #(line:match("^%s*") or "")
-    local var = line:sub(lead + 1):match("^([%w_]+)%.[%w_]+")
+    local trimmed = line:sub(lead + 1)
+    local var = trimmed:match("^([%w_]+)%.[%w_]+")
     if not var or KEYWORDS[var] then
-        return nil
+        return assigned_local(trimmed) and "source" or nil
     end
     -- 0-indexed column of the sink member identifier, one past `var.`.
     local member_col = lead + #var + 1
@@ -477,9 +512,37 @@ local function all_methods(buf)
     return out
 end
 
+--- The `@<name>` annotations of a method: those directly in its modifiers and those nested in a
+--- container annotation (`@Mappings({ @Mapping(…), … })`, `@ValueMappings({ … })`, also with an
+--- explicit `value = { … }`). The walk stays below the method's `modifiers` node, so annotations of
+--- the parameters or the body are never returned; a matched annotation is not searched further.
+---@param method TSNode a `method_declaration`
+---@param buf integer
+---@param name string simple annotation name (`Mapping` / `ValueMapping`)
+---@return TSNode[]
+local function method_annotations(method, buf, name)
+    local out = {}
+    local function walk(node)
+        for child in node:iter_children() do
+            if child:type() == "annotation" and name_text(child, buf) == name then
+                out[#out + 1] = child
+            else
+                walk(child)
+            end
+        end
+    end
+    for child in method:iter_children() do
+        if child:type() == "modifiers" then
+            walk(child)
+        end
+    end
+    return out
+end
+
 --- Interface `@Mapping` declarations for a resolved sink: only real (non-commented,
 --- tree-sitter parsed) `@Mapping` annotations on the method `method_name` with
---- `param_count` parameters whose target first/last segment equals `sink`.
+--- `param_count` parameters whose target has a segment equal to `sink` (see target_matches);
+--- annotations inside a `@Mappings({ … })` container count too (see method_annotations).
 ---
 --- Limitation: the overridden interface method is re-bound by name + arity, not by
 --- parameter types. Mapper methods overloaded on parameter type with the SAME name AND
@@ -499,26 +562,20 @@ function M.find_method_mappings(iface_buf, method_name, param_count, sink, names
 
     for _, method in ipairs(all_methods(iface_buf)) do
         if name_text(method, iface_buf) == method_name and count_params(method) == param_count then
-            for c in method:iter_children() do
-                if c:type() == "modifiers" then
-                    for ann in c:iter_children() do
-                        if ann:type() == "annotation" and name_text(ann, iface_buf) == "Mapping" then
-                            local text = vim.treesitter.get_node_text(ann, iface_buf)
-                            local target = text:match('target%s*=%s*"([^"]*)"')
-                            if target and M.target_matches(target, sink) then
-                                local srow, scol = ann:start()
-                                local line = vim.api.nvim_buf_get_lines(iface_buf, srow, srow + 1, false)[1]
-                                local hl_start, hl_end = M.matched_segment_span(line, names, side)
-                                results[#results + 1] = {
-                                    lnum = srow + 1,
-                                    col = scol,
-                                    text = (line or text):gsub("^%s+", ""),
-                                    hl_start = hl_start,
-                                    hl_end = hl_end,
-                                }
-                            end
-                        end
-                    end
+            for _, ann in ipairs(method_annotations(method, iface_buf, "Mapping")) do
+                local text = vim.treesitter.get_node_text(ann, iface_buf)
+                local target = text:match('target%s*=%s*"([^"]*)"')
+                if target and M.target_matches(target, sink) then
+                    local srow, scol = ann:start()
+                    local line = vim.api.nvim_buf_get_lines(iface_buf, srow, srow + 1, false)[1]
+                    local hl_start, hl_end = M.matched_segment_span(line, names, side)
+                    results[#results + 1] = {
+                        lnum = srow + 1,
+                        col = scol,
+                        text = (line or text):gsub("^%s+", ""),
+                        hl_start = hl_start,
+                        hl_end = hl_end,
+                    }
                 end
             end
         end
@@ -530,8 +587,9 @@ end
 --- Interface `@ValueMapping` declarations for a resolved enum constant: real (non-
 --- commented, tree-sitter parsed) `@ValueMapping` annotations on the method `method_name`
 --- with `param_count` parameters whose source or target string equals `value`. Mirrors
---- find_method_mappings for @Mapping. Constant-reference forms (`MappingConstants.*`) are
---- unquoted and intentionally not matched (they are not user enum constants).
+--- find_method_mappings for @Mapping, a `@ValueMappings({ … })` container included.
+--- Constant-reference forms (`MappingConstants.*`) are unquoted and intentionally not
+--- matched (they are not user enum constants).
 ---@param iface_buf integer
 ---@param method_name string
 ---@param param_count integer
@@ -542,28 +600,22 @@ function M.find_method_value_mappings(iface_buf, method_name, param_count, value
 
     for _, method in ipairs(all_methods(iface_buf)) do
         if name_text(method, iface_buf) == method_name and count_params(method) == param_count then
-            for c in method:iter_children() do
-                if c:type() == "modifiers" then
-                    for ann in c:iter_children() do
-                        if ann:type() == "annotation" and name_text(ann, iface_buf) == "ValueMapping" then
-                            local text = vim.treesitter.get_node_text(ann, iface_buf)
-                            local source = text:match('source%s*=%s*"([^"]*)"')
-                            local target = text:match('target%s*=%s*"([^"]*)"')
-                            if source == value or target == value then
-                                local srow, scol = ann:start()
-                                local line = vim.api.nvim_buf_get_lines(iface_buf, srow, srow + 1, false)[1]
-                                -- Highlight the enum constant this @ValueMapping matched on.
-                                local hl_start, hl_end = M.matched_segment_span(line, { [value] = true })
-                                results[#results + 1] = {
-                                    lnum = srow + 1,
-                                    col = scol,
-                                    text = (line or text):gsub("^%s+", ""),
-                                    hl_start = hl_start,
-                                    hl_end = hl_end,
-                                }
-                            end
-                        end
-                    end
+            for _, ann in ipairs(method_annotations(method, iface_buf, "ValueMapping")) do
+                local text = vim.treesitter.get_node_text(ann, iface_buf)
+                local source = text:match('source%s*=%s*"([^"]*)"')
+                local target = text:match('target%s*=%s*"([^"]*)"')
+                if source == value or target == value then
+                    local srow, scol = ann:start()
+                    local line = vim.api.nvim_buf_get_lines(iface_buf, srow, srow + 1, false)[1]
+                    -- Highlight the enum constant this @ValueMapping matched on.
+                    local hl_start, hl_end = M.matched_segment_span(line, { [value] = true })
+                    results[#results + 1] = {
+                        lnum = srow + 1,
+                        col = scol,
+                        text = (line or text):gsub("^%s+", ""),
+                        hl_start = hl_start,
+                        hl_end = hl_end,
+                    }
                 end
             end
         end
@@ -588,8 +640,11 @@ end
 --- Reached via a method-only descriptor (a reference with no target sink). The annotation
 --- may span several lines, so we scan its full row range and emit the specific line that
 --- carries the expression attribute and the matched token (multi-line @Mapping is common
---- for these). Matching is scoped to expression lines, so a plain `source`/`target` value
---- with the same name is not mistaken for an expression usage.
+--- for these). Only lines that carry an expression attribute are scanned, so a plain
+--- `source`/`target` value on a line WITHOUT one is not mistaken for an expression usage.
+--- On an expression line every quoted value is scanned, so a `target` / `source` value on
+--- that same line with the same name matches too. A `@Mappings({ … })` container is read
+--- like the direct annotations (see method_annotations).
 ---@param iface_buf integer
 ---@param method_name string
 ---@param param_count integer
@@ -603,28 +658,22 @@ function M.find_method_expression_mappings(iface_buf, method_name, param_count, 
 
     for _, method in ipairs(all_methods(iface_buf)) do
         if name_text(method, iface_buf) == method_name and count_params(method) == param_count then
-            for c in method:iter_children() do
-                if c:type() == "modifiers" then
-                    for ann in c:iter_children() do
-                        if ann:type() == "annotation" and name_text(ann, iface_buf) == "Mapping" then
-                            local srow, _ = ann:start()
-                            local erow, _ = ann:end_()
-                            local lines = vim.api.nvim_buf_get_lines(iface_buf, srow, erow + 1, false)
-                            for offset, line in ipairs(lines) do
-                                if M.is_expression_attribute_line(line) then
-                                    local hl_start, hl_end = M.matched_segment_span(line, names)
-                                    if hl_start then
-                                        results[#results + 1] = {
-                                            lnum = srow + offset,
-                                            col = hl_start,
-                                            text = line:gsub("^%s+", ""),
-                                            hl_start = hl_start,
-                                            hl_end = hl_end,
-                                        }
-                                        break
-                                    end
-                                end
-                            end
+            for _, ann in ipairs(method_annotations(method, iface_buf, "Mapping")) do
+                local srow, _ = ann:start()
+                local erow, _ = ann:end_()
+                local lines = vim.api.nvim_buf_get_lines(iface_buf, srow, erow + 1, false)
+                for offset, line in ipairs(lines) do
+                    if M.is_expression_attribute_line(line) then
+                        local hl_start, hl_end = M.matched_segment_span(line, names)
+                        if hl_start then
+                            results[#results + 1] = {
+                                lnum = srow + offset,
+                                col = hl_start,
+                                text = line:gsub("^%s+", ""),
+                                hl_start = hl_start,
+                                hl_end = hl_end,
+                            }
+                            break
                         end
                     end
                 end
@@ -716,12 +765,17 @@ local function enclosing_type_node(root, row, col)
     return nil
 end
 
---- Declaration positions (0-indexed) of a property's field + accessors WITHIN THE SAME
---- type as the cursor. Scoping to the enclosing type is essential: several model classes
---- can share one file (e.g. nested `TestClasses.*`), each with its own `name`/`getName`
---- — searching the whole buffer would re-introduce the cross-type over-matching we just
---- fixed. Only the record-header components and DIRECT body members are inspected (nested
---- type declarations are not descended into).
+--- Declaration positions (0-indexed) of the OTHER members of a property (field + accessors)
+--- when the cursor is on the DECLARATION of one of them: its name identifier in a field, a
+--- method or a record component of the enclosing type. In every other case (a usage, a
+--- parameter, a local variable, a member of another type) the result is empty: the members
+--- of the enclosing type are then unrelated to the symbol under the cursor, even when they
+--- have the same name, and the caller searches the cursor position only. The member under
+--- the cursor is never in the result (the caller already searches it at the cursor).
+--- Scoping to the enclosing type is essential: several model classes can share one file
+--- (e.g. nested `TestClasses.*`), each with its own `name`/`getName`. Only the record-header
+--- components and DIRECT body members are inspected (nested type declarations are not
+--- descended into).
 ---@param buf integer
 ---@param row integer 0-indexed
 ---@param col integer 0-indexed
@@ -738,12 +792,18 @@ function M.sibling_declaration_positions(buf, row, col, names)
     end
 
     local positions, seen = {}, {}
+    -- Set when the cursor is inside the name identifier of one of the members inspected below.
+    local on_declaration = false
     local function add(id_node)
         if not id_node then
             return
         end
         if names[vim.treesitter.get_node_text(id_node, buf)] then
-            local r, c = id_node:start()
+            local r, c, end_r, end_c = id_node:range()
+            if r == row and end_r == row and c <= col and col < end_c then
+                on_declaration = true
+                return
+            end
             local key = r .. ":" .. c
             if not seen[key] then
                 seen[key] = true
@@ -789,7 +849,7 @@ function M.sibling_declaration_positions(buf, row, col, names)
         end
     end
 
-    return positions
+    return on_declaration and positions or {}
 end
 
 return M

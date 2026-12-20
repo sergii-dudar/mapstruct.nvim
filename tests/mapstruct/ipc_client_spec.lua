@@ -158,6 +158,64 @@ describe("mapstruct.ipc_client", function()
         assert.is_false(ipc_client.is_connected())
     end)
 
+    it("answers the caller of a connect attempt that disconnect() cancels", function()
+        -- given: a fresh client that waits for the server to accept
+        ipc_client = helper.reload("mapstruct.ipc_client")
+        local outcomes = {}
+        ipc_client.connect("/tmp/test.sock", function(success, err)
+            table.insert(outcomes, { success = success, err = err })
+        end)
+
+        -- when: the server process exits, and its cleanup disconnects
+        ipc_client.disconnect("Server exited with code 1")
+
+        -- then: the caller gets the failure
+        assert.are.same({ { success = false, err = "Server exited with code 1" } }, outcomes)
+
+        -- when: the cancelled attempt gets a late answer, and a second disconnect comes
+        pipe.on_connect(nil)
+        ipc_client.disconnect("Server cleanup")
+
+        -- then: no second answer, and no connection
+        assert.are.equal(1, #outcomes)
+        assert.is_false(ipc_client.is_connected())
+    end)
+
+    it("answers the caller of an older connect attempt when a new attempt replaces it", function()
+        -- given
+        ipc_client = helper.reload("mapstruct.ipc_client")
+        local first, second = nil, nil
+        ipc_client.connect("/tmp/test.sock", function(success, err)
+            first = { success = success, err = err }
+        end)
+
+        -- when
+        ipc_client.connect("/tmp/test.sock", function(success, err)
+            second = { success = success, err = err }
+        end)
+        pipe.on_connect(nil)
+
+        -- then
+        assert.are.same({ success = false, err = "Connect superseded" }, first)
+        assert.is_true(second.success)
+    end)
+
+    it("does not call the connect callback again after the connect succeeded", function()
+        -- given
+        ipc_client = helper.reload("mapstruct.ipc_client")
+        local calls = 0
+        ipc_client.connect("/tmp/test.sock", function()
+            calls = calls + 1
+        end)
+        pipe.on_connect(nil)
+
+        -- when
+        ipc_client.disconnect("Server cleanup")
+
+        -- then
+        assert.are.equal(1, calls)
+    end)
+
     it("sends a heartbeat when idle", function()
         -- when
         timer.callback()

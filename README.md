@@ -15,8 +15,8 @@
 - **References that know MapStruct**: on a field, `gr` also shows the `@Mapping` lines that map it.
 - **Method types** for other tools: the source parameters and the target type of a mapper method.
 
-It works only in Java files whose class name matches the `mapper_file_patterns` option. The default is
-`{ "Mapper" }`.
+Completion and go to definition work only in Java files whose class name matches the `mapper_file_patterns`
+option. The default is `{ "Mapper" }`. `gr` works in each Java file.
 
 ## How it works
 
@@ -33,9 +33,11 @@ The plugin is made for speed: the completion must keep up with your typing and m
   small request to it.
 - **A local Unix socket.** Neovim and the server send JSON lines over a socket, without HTTP.
 - **Treesitter in Neovim.** The plugin finds the annotation, the method and the path in the syntax tree of the buffer.
-- **Never on the main loop.** The slow steps (a type lookup, `javap`) run asynchronously. You can type while they run.
-- **Caches.** Type locations, method parameters and `javap` output stay in memory for 5 minutes, so the next
-  completion in the mapper is faster.
+- **Asynchronous completion.** The type lookups of a completion run asynchronously, and you can type while they
+  run. Two steps are synchronous: the server start reads the classpath from jdtls one time, and the plugin asks
+  jdtls if it is ready until jdtls says yes.
+- **Caches.** The types of each mapper method and the results of the type lookups stay in memory for 5 minutes
+  after their last use, so the next completion in the mapper is faster.
 
 | Step (demo project) | Time |
 |---|---|

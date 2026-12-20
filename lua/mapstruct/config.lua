@@ -51,9 +51,10 @@ M.defaults = {
     -- JSON file that keeps the picker's <C-t> "show test references" choice across restarts.
     state_file = vim.fn.stdpath("state") .. "/mapstruct.nvim.json",
 
-    -- Mapper files: completion, path goto and the MapStruct part of `gr` work only in a Java buffer
-    -- whose class name (file name without ".java", or the type of a jdt:// buffer) matches one of
-    -- these Lua patterns. Unanchored, so "Mapper" also matches "MapperUtils"; use "Mapper$" for a suffix.
+    -- Mapper files: completion and path goto work only in a Java buffer whose class name (file name
+    -- without ".java", or the type of a jdt:// buffer) matches one of these Lua patterns. Unanchored,
+    -- so "Mapper" also matches "MapperUtils"; use "Mapper$" for a suffix. The references picker (`gr`)
+    -- does not use this option: it works in each Java file and finds the generated mapper code itself.
     mapper_file_patterns = { "Mapper" },
 }
 

@@ -105,7 +105,7 @@ local function java_major_version(java_cmd)
     return tonumber(version:match("^1%.(%d+)") or version:match("^(%d+)"))
 end
 
---- Report the Java command of the server and `javap`.
+--- Report the Java command of the server.
 ---@param opts table
 local function check_java(opts)
     vim.health.start("mapstruct: Java")
@@ -124,20 +124,16 @@ local function check_java(opts)
             vim.health.ok(string.format("%s: Java %d", java_cmd, version))
         end
     end
-    if vim.fn.executable("javap") == 1 then
-        vim.health.ok("javap: found")
-    else
-        vim.health.warn("javap not found: the fallback that reads the method parameters from class files does not work")
-    end
 end
 
 --- Report each jdtls client and whether it has loaded the project.
+--- jdtls is always necessary: it resolves the types of the mapper method. `use_jdtls_classpath`
+--- only selects where the server classpath comes from.
 ---@param opts table
 local function check_jdtls(opts)
     vim.health.start("mapstruct: jdtls")
     if opts.use_jdtls_classpath == false then
-        vim.health.info("not used: use_jdtls_classpath is false, the server uses the classpath option")
-        return
+        vim.health.info("use_jdtls_classpath is false: the server classpath comes from the classpath option")
     end
     local clients = vim.lsp.get_clients({ name = "jdtls" })
     if #clients == 0 then
@@ -148,7 +144,10 @@ local function check_jdtls(opts)
     for _, client in ipairs(clients) do
         local label = "jdtls (" .. (client.root_dir or "no root") .. ")"
         local bufnr = next(client.attached_buffers)
-        if bufnr and classpath.is_jdtls_ready(bufnr) then
+        if not bufnr then
+            -- The ready check asks jdtls through a buffer of the client.
+            vim.health.info(label .. ": no attached buffer, open a Java file of the project to check it")
+        elseif classpath.is_jdtls_ready(bufnr) then
             vim.health.ok(label .. ": ready")
         else
             vim.health.info(label .. ": not ready yet, the server starts when jdtls has loaded the project")
@@ -206,7 +205,12 @@ local function check_server(opts)
         )
     end
     vim.health.info("Neovim log: " .. vim.fn.stdpath("log") .. "/mapstruct.nvim.log")
-    vim.health.info("server log: " .. vim.fn.expand(opts.log_file))
+    -- A falsy log_file is not passed to the server (server.lua): the server then writes to its own default file.
+    if opts.log_file then
+        vim.health.info("server log: " .. vim.fn.expand(opts.log_file))
+    else
+        vim.health.info("server log: the default of the server (log_file is not set)")
+    end
 end
 
 --- Run the health check.

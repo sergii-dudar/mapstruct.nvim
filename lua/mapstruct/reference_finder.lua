@@ -7,13 +7,16 @@
 -- module surfaces those declaration lines too, alongside the native references, in one
 -- Snacks picker.
 --
--- Discovery — references for the symbol under the cursor AND its sibling field/accessors
--- (get/set/is + record accessor) declared in the same enclosing type, unioned (MapStruct
--- emits accessor-based code, so a bare field alone can miss the generated usages). The
--- locations both feed the native items and anchor a per-reference @Mapping resolution.
--- For each reference that lands in a generated *MapperImpl.java we resolve the exact
--- interface @Mapping that produced it (reference_resolver, treesitter on the already-
--- loaded impl buffer):
+-- Discovery — references for the symbol under the cursor AND, when the cursor is on the
+-- DECLARATION of a field / accessor, its sibling field/accessors (get/set/is + record
+-- accessor) declared in the same enclosing type, unioned (MapStruct emits accessor-based
+-- code, so a bare field alone can miss the generated usages). On a usage, a parameter or a
+-- local variable only the cursor symbol is searched: the members of the enclosing type are
+-- then unrelated to it. The locations both feed the native items and anchor a per-reference
+-- @Mapping resolution. For each reference that lands in a generated *MapperImpl.java we
+-- resolve the exact interface @Mapping that produced it (reference_resolver, treesitter on
+-- the impl buffer, which is loaded only after its file passed the "generated impl" check
+-- on the path / the head of the file — a hand-written `*Impl.java` is never loaded):
 --   field usage in *MapperImpl.java
 --     --(resolve_sinks: enclosing @Override mapping method + target setter "sink")-->
 --   deeply-nested paths compile into private helper methods that override nothing, so
@@ -38,17 +41,24 @@
 -- (jdtls `Internal error`, e.g. a JDT crash while resolving a library's attached sources)
 -- is reported, never folded into "No references found": an error notification replaces
 -- the spinner when nothing can be shown, a warning precedes the picker when the results
--- are partial (see report_request_errors).
+-- are partial (see report_request_errors). A single failed `@Mapping` lookup is logged and
+-- skipped; it never costs the references that were found.
+--
+-- One search at a time — a new `find_references` first cancels the search that is still
+-- active (`active_search`): its open jdtls requests are cancelled, its temporary scope is
+-- restored, its watchdog and spinner stop, and an answer that still arrives for it does
+-- nothing. So two searches never share the scope switch or the spinner.
 --
 -- Scope — jdtls searches with its `java.search.scope` preference (`all` | `main` |
 -- `projectOnly`, see jdtls-config-util). The configured value is `all` (the preference also
 -- scopes workspace/symbol, which must see library classes); a search that needs another
 -- value gets it for ONE search: the live preference is switched through
 -- workspace/didChangeConfiguration right before the references requests and restored once
--- they have all answered (override_search_scope). Plain `gr` in a file of the project uses
--- the `project_search_scope` option (e.g. `projectOnly`: fast, no libraries; default false = no
--- switch); `gr` in library code (jdt:// class file, a file outside the jdtls root) stays on the
--- configured `all`; `opts.scope` (`gR` / `gM` in java-config.lua) names the scope explicitly.
+-- they have all answered, or when the search ends in another way (override_search_scope).
+-- Plain `gr` in a file of the project uses the `project_search_scope` option (e.g.
+-- `projectOnly`: fast, no libraries; default false = no switch); `gr` in library code (jdt://
+-- class file, a file outside the jdtls root) stays on the configured `all`; `opts.scope`
+-- (`gR` / `gM` in java-config.lua) names the scope explicitly.
 -- Entry point:
 -- `M.find_references(opts)`, registered as the Java `references` navigation handler in
 -- `utils/lang/java/lsp-java.lua`; defers to `opts.fallback` when there is no jdtls
@@ -63,16 +73,22 @@ local logging_util = require("reef.log")
 local config = require("mapstruct.config")
 local log = logging_util.new({ name = "MapStructRefs", filename = "mapstruct.nvim.log" })
 
--- Search-spinner notifier id + a watchdog timeout (ms) that force-stops it if a jdtls
--- request ever hangs, so the spinner can never be left spinning.
+-- Search-spinner notifier id + the watchdog timeout (ms) of each phase of a search (the
+-- references requests, then the @Mapping lookups): the spinner can never be left spinning,
+-- and a lookup that hangs cannot hold back the references that were found.
 local SPINNER_ID = "mapstruct-references"
 local SPINNER_TIMEOUT_MS = 30000
+
+-- Most lines read from the head of an on-disk `*Impl.java` to find its `@Generated`
+-- annotation (the read stops earlier, at the class declaration).
+local IMPL_HEAD_MAX_LINES = 400
 
 local M = {}
 
 --- Persisted setting (reef.state → the `state_file` option, a JSON file): include `src/test`
---- references in the picker. <C-t> toggles it and the choice survives restarts and is shared
---- by every Neovim instance. Useful while working on tests.
+--- references in the picker. <C-t> toggles it and the choice survives restarts. A Neovim
+--- instance reads the file one time, so another running instance sees the change only after
+--- its own restart or its own toggle. Useful while working on tests.
 M.SHOW_TESTS_KEY = "java.references.show_tests"
 
 local state_store = nil ---@type reef.state.Store|nil
@@ -86,17 +102,58 @@ local function state()
     return state_store
 end
 
+--- The "show tests" choice of this session when the state file could not be written (nil = the
+--- store has it), so that <C-t> still works without a writable `state_file`.
+---@type boolean|nil
+local session_show_tests = nil
+
+--- Whether the failed write of the state file was already reported (one warning, not one per <C-t>).
+local warned_state_write = false
+
+--- Whether test references are shown: the session value after a failed write, else the persisted one.
 ---@return boolean
 local function show_tests_enabled()
+    if session_show_tests ~= nil then
+        return session_show_tests
+    end
     return state().get(M.SHOW_TESTS_KEY, false) == true
+end
+
+--- Flip the "show tests" choice and persist it. A state file that cannot be written (missing
+--- folder, `~` in the path, read-only) must not break the toggle: the new value then lives in
+--- this session only, and one warning says so.
+---@return boolean shown the new value
+---@return boolean persisted whether the state file has it
+local function toggle_show_tests()
+    local shown = not show_tests_enabled()
+    local ok, err = pcall(function()
+        state().set(M.SHOW_TESTS_KEY, shown)
+    end)
+    if ok then
+        session_show_tests = nil
+        return shown, true
+    end
+    session_show_tests = shown
+    log.warn("cannot write the state file:", err)
+    if not warned_state_write then
+        warned_state_write = true
+        vim.notify(
+            ("[MapStruct] cannot save the test references choice (state_file %s): %s"):format(
+                tostring(config.get().state_file),
+                tostring(err)
+            ),
+            vim.log.levels.WARN
+        )
+    end
+    return shown, false
 end
 
 --- Cheap URI prefilter for reference locations worth inspecting as a generated
 --- mapper impl. MapStruct names the generated class `<X>Impl` where the mapper type
 --- `<X>` need NOT contain "Mapper" (it can be any name, e.g. `FooConverter`), so we
 --- only require the `Impl` suffix here — no "Mapper" in the name, no generated-dir.
---- Content qualification (qualifies_as_generated_impl) and the decisive parent
---- `@Mapper` gate (declares_mapper) run afterwards on the loaded buffer.
+--- The "generated" check (qualifies_as_generated_impl, no buffer needed) and the decisive
+--- parent `@Mapper` gate (declares_mapper, on the loaded mapper buffer) run afterwards.
 ---@param uri string
 ---@return boolean
 local function candidate_impl_uri(uri)
@@ -110,28 +167,40 @@ local function candidate_impl_uri(uri)
     return vim.uri.to_fname(uri):match("Impl%.java$") ~= nil
 end
 
---- Whether a loaded `*Impl` buffer looks annotation-processor-generated. Signals:
----  • on-disk — a `generated-sources` / `build/generated` dir, OR a `@Generated`
----    annotation (`javax.annotation.processing.Generated`, retention SOURCE — so it
----    is present in generated `.java` but absent from decompiled library bytecode).
+--- Whether an `*Impl` reference target looks annotation-processor-generated. Decided WITHOUT
+--- loading a buffer, so a reference in a hand-written `*ServiceImpl.java` costs one short
+--- file read and no `BufRead` / `FileType` / LSP attach. Signals:
+---  • on-disk path — Maven `target/generated-sources/…` and `target/generated-test-sources/…`
+---    (the impl of a mapper in `src/test`), Gradle `build/generated/…` (main and test).
+---  • on-disk content — a `@Generated` annotation (`javax.annotation.processing.Generated`,
+---    retention SOURCE — so it is present in generated `.java` but absent from decompiled
+---    library bytecode) in the head of the file. It stands before the class declaration, so
+---    the read stops there (or after IMPL_HEAD_MAX_LINES lines).
 ---  • library (`jdt://`) — `@Generated` is stripped from bytecode, so accept here and
 ---    let the parent `@Mapper` gate decide.
 --- This is a candidate filter only; declares_mapper is what actually confirms a
 --- MapStruct mapper (so non-MapStruct generated `*Impl` classes are rejected there).
----@param bufnr integer
 ---@param uri string
 ---@return boolean
-local function qualifies_as_generated_impl(bufnr, uri)
+local function qualifies_as_generated_impl(uri)
     if vim.startswith(uri, "jdt://") then
         return true
     end
     local file = vim.uri.to_fname(uri)
-    if file:find("/target/generated%-sources/") or file:find("/build/generated/") then
+    if file:find("/target/generated%-[%w%-]*sources/") or file:find("/build/generated/") then
         return true
     end
-    for _, line in ipairs(vim.api.nvim_buf_get_lines(bufnr, 0, 60, false)) do
+    local ok, head = pcall(vim.fn.readfile, file, "", IMPL_HEAD_MAX_LINES)
+    if not ok then
+        return false
+    end
+    for _, line in ipairs(head) do
         if line:find("@Generated") then
             return true
+        end
+        -- The class declaration (only modifiers before the keyword): no `@Generated` came before it.
+        if line:find("^[%a%s]*%f[%a]class%s+[%w_$]") then
+            return false
         end
     end
     return false
@@ -208,23 +277,52 @@ local function mapper_impl_supertype_pos(bufnr)
     return nil
 end
 
---- Whether a reference's file path denotes a test source. Test references are
---- hidden by default (toggle back with <C-t>). Heuristic: the lowercase path matches one of
---- the `test_path_patterns` option (Lua patterns; default a `test` directory segment — e.g.
---- `…/src/test/java/…`).
----@param file string
----@return boolean
-local function is_test_ref(file)
-    if type(file) ~= "string" then
+--- `test_path_patterns` entries already reported as unusable, so that a wrong option warns one
+--- time, not once per `gr`.
+---@type table<any, boolean>
+local warned_test_patterns = {}
+
+--- Build the "is this file a test source" test for one picker. Test references are hidden by
+--- default (toggle back with <C-t>). Heuristic: the lowercase path matches one of the
+--- `test_path_patterns` option (Lua patterns; default a `test` directory segment — e.g.
+--- `…/src/test/java/…`). The option is read one time here, not once per reference.
+--- A malformed entry must not cost the search result. Lua has no way to check a pattern before
+--- it is used (the matcher raises the error only when it reaches the bad part), so every match
+--- runs under `pcall`: the first error drops that entry for this picker and warns one time.
+---@return fun(file: any): boolean is_test_ref
+local function test_ref_matcher()
+    local patterns = config.get().test_path_patterns
+    if type(patterns) ~= "table" then
+        patterns = {}
+    end
+    local unusable = {} ---@type table<any, boolean>
+    return function(file)
+        if type(file) ~= "string" then
+            return false
+        end
+        local path = file:lower()
+        for _, pattern in ipairs(patterns) do
+            if not unusable[pattern] then
+                local ok, found = pcall(string.find, path, pattern)
+                if not ok then
+                    unusable[pattern] = true
+                    if not warned_test_patterns[pattern] then
+                        warned_test_patterns[pattern] = true
+                        vim.notify(
+                            ("[MapStruct] ignoring the test_path_patterns entry %s: %s"):format(
+                                vim.inspect(pattern),
+                                tostring(found)
+                            ),
+                            vim.log.levels.WARN
+                        )
+                    end
+                elseif found then
+                    return true
+                end
+            end
+        end
         return false
     end
-    local path = file:lower()
-    for _, pattern in ipairs(config.get().test_path_patterns or {}) do
-        if path:find(pattern) then
-            return true
-        end
-    end
-    return false
 end
 
 --- Whether a native reference item is the symbol under the cursor (the location
@@ -273,19 +371,15 @@ local function make_item(file, lnum, col, text, end_pos)
     }
 end
 
---- End of a native reference's highlight span (the symbol under the range), mirroring
---- `Snacks.picker.source.lsp` (fix_locs): prefer the quickfix end when Neovim populated
---- it, else derive a same-line end from the original LSP range carried in `user_data`.
---- Returns nil when the span can't be determined (highlight falls back to the line).
+--- End of a native reference's highlight span (the symbol under the range), as
+--- `Snacks.picker.source.lsp` builds it: the quickfix end that `vim.lsp.util.locations_to_items`
+--- sets for every location (Neovim 0.13). Returns nil for an entry without it (the highlight
+--- then falls back to the line).
 ---@param qf vim.quickfix.entry
 ---@return integer[]|nil # {lnum, col} exclusive end col (0-indexed)
 local function native_end_pos(qf)
     if qf.end_lnum and qf.end_col then
         return { qf.end_lnum, qf.end_col - 1 }
-    end
-    local range = qf.user_data and qf.user_data.range
-    if range and range.start.line == range["end"].line then
-        return { qf.lnum, (qf.col or 1) - 1 + (range["end"].character - range.start.character) }
     end
     return nil
 end
@@ -307,6 +401,7 @@ local function open_picker(mapping_items, native_items, scope_tag)
 
     -- Split native references into source vs test so tests can sit at the bottom and
     -- be hidden by default.
+    local is_test_ref = test_ref_matcher()
     local sources, tests = {}, {}
     for _, item in ipairs(native_items) do
         if is_test_ref(item.file) then
@@ -326,6 +421,10 @@ local function open_picker(mapping_items, native_items, scope_tag)
     -- Show tests when they are the only thing to show (else the picker would look
     -- empty), regardless of the persisted flag.
     local force_tests = #mapping_items == 0 and #sources == 0 and #tests > 0
+    -- A single visible item is confirmed without a picker (`auto_confirm`) only when no test
+    -- reference is hidden behind it: else the jump would hide that test usages exist, because
+    -- the title hint below is never seen.
+    local tests_hidden = #tests > 0 and not force_tests and not show_tests_enabled()
 
     --- Title with a `<C-t> show|hide N test refs` hint whenever test references exist,
     --- so a hidden `src/test` usage is never mistaken for a missing one and the way back
@@ -374,7 +473,7 @@ local function open_picker(mapping_items, native_items, scope_tag)
     Snacks.picker.pick({
         title = title_for(),
         format = "file",
-        auto_confirm = true,
+        auto_confirm = not tests_hidden,
         layout = layout,
         sort = { fields = { "rank", { name = "score", desc = true }, "idx" } },
         finder = build,
@@ -387,10 +486,17 @@ local function open_picker(mapping_items, native_items, scope_tag)
             -- whose source loads asynchronously; keep the jump position honest so we don't
             -- get parked on line 1 (see reef.snacks.picker.reposition_after_jump).
             confirm = picker_util.confirm_with_reposition,
-            -- Flip the session-persistent flag so the choice carries to later pickers.
+            -- Flip the persisted flag so the choice carries to later pickers (and to this
+            -- session only when the state file cannot be written, see toggle_show_tests).
             toggle_tests = function(picker)
-                local shown = state().toggle(M.SHOW_TESTS_KEY, false)
-                vim.notify("Test references " .. (shown and "shown" or "hidden") .. " (persisted)", vim.log.levels.INFO)
+                local shown, persisted = toggle_show_tests()
+                vim.notify(
+                    ("Test references %s (%s)"):format(
+                        shown and "shown" or "hidden",
+                        persisted and "persisted" or "this session only"
+                    ),
+                    vim.log.levels.INFO
+                )
                 -- Re-render the title hint (`picker.title` feeds the `{title}` placeholder).
                 if picker.update_titles then
                     picker.title = title_for()
@@ -407,17 +513,22 @@ end
 --- `main` = the same minus test code, `projectOnly` = sources + referenced projects only.
 local SEARCH_SCOPES = { all = true, main = true, projectOnly = true }
 
---- Force `java.search.scope` for ONE reference search. jdtls reads the preference when it
---- starts processing a references request, so the switch is sent (a notification, handled
+--- Force `java.search.scope` for ONE reference search. jdtls reads the preference at the
+--- start of each sub-search of a references request (the symbol, then for a field its
+--- getter, setter and builder method), so the switch is sent (a notification, handled
 --- by the server in order before the request) right before the requests, and the configured
---- value is restored by the returned function once every request has answered or the
---- watchdog fired. jdtls rebuilds its Preferences from the settings map of every
---- didChangeConfiguration, hence the full `client.settings` is resent both times with only
---- `java.search.scope` replaced; a client without a `java` settings table is left alone (a
---- partial map would reset every other preference to its default). The restore sends the
---- configured scope EXPLICITLY (`all` when the setting is absent): jdtls keeps the previous
---- value of a key missing from the map, so resending the original settings without the key
---- would leave the server on the overridden scope (verified live: a `gM` left `gr` on `main`).
+--- value is restored by the returned function once every request has answered or the search
+--- ended in another way (timeout, error, replaced by a new search). jdtls rebuilds its
+--- Preferences from the settings map of every didChangeConfiguration, hence the full
+--- `client.settings` is resent both times with only `java.search.scope` replaced; a client
+--- without a `java` settings table is left alone (a partial map would reset every other
+--- preference to its default). The restore sends the configured scope EXPLICITLY (`all` when
+--- the setting is absent): jdtls keeps the previous value of a key missing from the map, so
+--- resending the original settings without the key would leave the server on the overridden
+--- scope (verified live: a `gM` left `gr` on `main`).
+--- `client.settings` itself is never changed, so it always holds the configured scope; both
+--- notifications copy it at the moment they are sent, so a setting that other code changed
+--- while the search ran is not sent back in its old state by the restore.
 ---@param client vim.lsp.Client
 ---@param scope? "all"|"main"|"projectOnly"
 ---@return fun() restore idempotent; no-op when nothing was switched
@@ -438,12 +549,23 @@ local function override_search_scope(client, scope)
     if configured == scope then
         return noop
     end
-    local function with_scope(value)
-        local copy = vim.deepcopy(settings)
-        copy.java.search = vim.tbl_extend("force", copy.java.search or {}, { scope = value })
+
+    --- A deep copy of the client's settings as they are NOW, with only `java.search.scope` replaced:
+    --- by `value`, or without it by the configured scope written explicitly (`all` when absent).
+    ---@param value? string
+    ---@return table
+    local function settings_with_scope(value)
+        local current = client.settings
+        local copy = type(current) == "table" and vim.deepcopy(current) or {}
+        local java = type(copy.java) == "table" and copy.java or {}
+        local search = type(java.search) == "table" and java.search or {}
+        search.scope = value or search.scope or "all"
+        java.search = search
+        copy.java = java
         return copy
     end
-    client:notify("workspace/didChangeConfiguration", { settings = with_scope(scope) })
+
+    client:notify("workspace/didChangeConfiguration", { settings = settings_with_scope(scope) })
     log.debug("java.search.scope:", configured, "->", scope)
     local restored = false
     return function()
@@ -451,8 +573,9 @@ local function override_search_scope(client, scope)
             return
         end
         restored = true
-        client:notify("workspace/didChangeConfiguration", { settings = with_scope(configured) })
-        log.debug("java.search.scope: restored", configured)
+        local restored_settings = settings_with_scope(nil)
+        client:notify("workspace/didChangeConfiguration", { settings = restored_settings })
+        log.debug("java.search.scope: restored", restored_settings.java.search.scope)
     end
 end
 
@@ -505,15 +628,34 @@ local function is_project_buffer(client, bufnr)
     return is_under(name, root) or is_under(vim.uv.fs_realpath(name) or name, vim.uv.fs_realpath(root) or root)
 end
 
+--- A search of `find_references` that has not ended yet. `cancel` ends it without a result: it
+--- cancels the open jdtls requests, restores the scope and stops the watchdog and the spinner.
+---@class mapstruct.ReferenceSearch
+---@field cancel fun()
+
+--- The search that is still active (nil when none). Only one runs at a time: a new
+--- `find_references` cancels this one first. The table is also the "generation" token of the
+--- search: every asynchronous step continues only while `active_search` is still its own
+--- table, so an answer that arrives for an ended or replaced search does nothing.
+---@type mapstruct.ReferenceSearch|nil
+local active_search = nil
+
 --- @Mapping-augmented `gr` for the field under the cursor. Unions references for the
---- symbol and its sibling accessors, resolves each generated-impl usage to the exact
---- interface `@Mapping` (via its target sink), then opens a single SYNCHRONOUS Snacks
---- picker over lists we own: `@Mapping` declarations on top, then source/test references
---- (see `open_picker`). Defers to `opts.fallback` only when there is no jdtls client /
---- no symbol under the cursor.
+--- symbol and (on a declaration) its sibling accessors, resolves each generated-impl usage
+--- to the exact interface `@Mapping` (via its target sink), then opens a single SYNCHRONOUS
+--- Snacks picker over lists we own: `@Mapping` declarations on top, then source/test
+--- references (see `open_picker`). Defers to `opts.fallback` only when there is no jdtls
+--- client / no symbol under the cursor. A search that is still active is cancelled first.
+--- `opts.bufnr` / `opts.row` / `opts.col` must be the buffer and cursor of the current
+--- window (their defaults): the symbol name is read with `<cword>` there.
 ---@param opts { bufnr?: integer, row?: integer, col?: integer, fallback?: fun(), scope?: "all"|"main"|"projectOnly" }
 function M.find_references(opts)
     opts = opts or {}
+    -- One search at a time: a new `gr` replaces the search that is still active, also when
+    -- this call then defers to the fallback (which so never runs on a temporary scope).
+    if active_search then
+        active_search.cancel()
+    end
     -- Explicit one-shot `java.search.scope` (`gR` / `gM`, see override_search_scope); unknown
     -- values are ignored.
     local scope = opts.scope
@@ -559,61 +701,148 @@ function M.find_references(opts)
         augment = false
     end
 
-    local restore_scope = override_search_scope(client, search_scope)
-
     local encoding = client.offset_encoding or "utf-16"
     local cur_file = vim.fs.normalize(vim.api.nvim_buf_get_name(bufnr))
     local cur_lnum = row + 1
 
-    -- Search spinner: started here, always stopped exactly once — by `show` on the first
-    -- terminal result, or by the watchdog if a jdtls request hangs / never returns — so it
-    -- can never be left spinning.
+    -- Search spinner: started here, always stopped exactly once — by `show` on the terminal
+    -- result, by a failure report, by the watchdog if a jdtls request hangs / never returns,
+    -- or by the next search that replaces this one — so it can never be left spinning.
     spinner.start("🔍 Searching references…", { id = SPINNER_ID })
 
-    local finished = false
-    local watchdog = vim.uv.new_timer()
+    -- This search (see `active_search`): the state below lives until `end_search`.
+    ---@type mapstruct.ReferenceSearch
+    local search = {}
+    active_search = search
 
-    --- Stop the spinner exactly once and tear down the watchdog.
+    local open_requests = {} ---@type table<integer, boolean> ids of the jdtls requests without an answer yet
+    -- Replaced by the real restore when the scope is switched, right before the requests.
+    local restore_scope = function() end
+    local spinner_stopped = false
+    local watchdog = nil ---@type uv.uv_timer_t|nil
+
+    --- Stop the spinner exactly once: `stop_fn` hides it or replaces it with a final message.
     ---@param stop_fn fun()
     local function finish_spinner(stop_fn)
-        if finished then
+        if spinner_stopped then
             return
         end
-        finished = true
+        spinner_stopped = true
+        stop_fn()
+    end
+
+    --- Stop and close the watchdog timer, when there is one.
+    local function stop_watchdog()
         if watchdog then
             watchdog:stop()
             watchdog:close()
             watchdog = nil
         end
-        stop_fn()
     end
 
-    if watchdog then
-        watchdog:start(
+    --- (Re)start the watchdog with the full timeout: each phase of the search (the references
+    --- requests, then the @Mapping lookups) gets its own. `on_timeout` runs at most once.
+    ---@param on_timeout fun()
+    local function arm_watchdog(on_timeout)
+        stop_watchdog()
+        local timer = vim.uv.new_timer()
+        if not timer then
+            return
+        end
+        watchdog = timer
+        timer:start(
             SPINNER_TIMEOUT_MS,
             0,
             vim.schedule_wrap(function()
-                -- The requests are still pending server-side; jdtls has read the scope by now.
-                restore_scope()
-                finish_spinner(function()
-                    spinner.stop(false, "Reference search timed out", { id = SPINNER_ID, timeout = 3000 })
-                end)
+                -- Stopped or re-armed while this callback waited on the main loop: not ours any more.
+                if watchdog ~= timer then
+                    return
+                end
+                stop_watchdog()
+                on_timeout()
             end)
         )
     end
 
-    -- Every terminal result funnels through here: stop the spinner (once), then open the
-    -- picker (or its "No references found" notice). Results that arrive after a watchdog
-    -- timeout still open the picker; the spinner is simply already stopped.
+    --- End this search (result shown, failure reported, or replaced by a new search): an answer
+    --- that comes later does nothing, the jdtls requests that are still open are cancelled, the
+    --- temporary scope is restored and the watchdog stops.
+    local function end_search()
+        if active_search == search then
+            active_search = nil
+        end
+        for id in pairs(open_requests) do
+            -- Best effort: a client that stopped, or a failing `LspRequest` autocmd, must not block us.
+            pcall(client.cancel_request, client, id)
+        end
+        open_requests = {}
+        restore_scope()
+        stop_watchdog()
+    end
+
+    --- Replace this search by a newer one: end it without a result and hide its spinner.
+    function search.cancel()
+        end_search()
+        finish_spinner(function()
+            spinner.cancel({ id = SPINNER_ID })
+        end)
+    end
+
+    --- Send a jdtls request of this search. `on_answer` runs on the main loop and only while the
+    --- search is still active. The request id is kept until the answer comes, so that `end_search`
+    --- can cancel what is still open.
+    ---@param method string
+    ---@param params table
+    ---@param on_answer fun(err: lsp.ResponseError|nil, result: any)
+    ---@param request_bufnr? integer
+    ---@return boolean sent false when the request could not be sent (`on_answer` is then never called)
+    local function request(method, params, on_answer, request_bufnr)
+        local sent, request_id
+        sent, request_id = client:request(method, params, function(err, result)
+            vim.schedule(function()
+                if request_id then
+                    open_requests[request_id] = nil
+                end
+                if active_search == search then
+                    on_answer(err, result)
+                end
+            end)
+        end, request_bufnr)
+        if sent and request_id then
+            open_requests[request_id] = true
+        end
+        return sent and true or false
+    end
+
+    -- Watchdog of the references phase, armed BEFORE the scope switch so that the scope is
+    -- restored also when a later step of this function fails. jdtls can still be at work
+    -- (a search on `all` takes minutes on a large classpath), so this timeout does not end the
+    -- search: a late answer still opens the picker, and a new `gr` cancels it. Only the spinner
+    -- stops, and the scope goes back: jdtls reads it per sub-search, so what is still to run
+    -- then uses the configured scope.
+    arm_watchdog(function()
+        restore_scope()
+        finish_spinner(function()
+            spinner.stop(false, "Reference search timed out", { id = SPINNER_ID, timeout = 3000 })
+        end)
+    end)
+
+    --- Every terminal result funnels through here: end the search, stop the spinner (once),
+    --- then open the picker (or its "No references found" notice).
+    ---@param mapping_items snacks.picker.finder.Item[]
+    ---@param native_items snacks.picker.finder.Item[]
     local function show(mapping_items, native_items)
+        end_search()
         finish_spinner(function()
             spinner.cancel({ id = SPINNER_ID })
         end)
         open_picker(mapping_items, native_items, scope_tag)
     end
 
-    -- Resolve the (unioned) reference locations: build the native items, then map each
-    -- generated-impl reference to the exact interface @Mapping via its target sink.
+    --- Resolve the (unioned) reference locations: build the native items, then map each
+    --- generated-impl reference to the exact interface @Mapping via its target sink. A lookup
+    --- that fails or hangs is logged and skipped: the references always reach the picker.
+    ---@param locations lsp.Location[]
     ---@param names table<string, boolean> field + accessor tokens, used to highlight the word in @Mapping lines
     local function process(locations, names)
         -- Native reference items: drop the cursor's own location (Snacks
@@ -667,6 +896,8 @@ function M.find_references(opts)
         -- so we tell the user rather than silently dropping it.
         local depth_truncated = false
 
+        --- Show the references with the @Mapping lines collected so far (all of them, unless the
+        --- watchdog cut the lookups short).
         local function finish()
             if depth_truncated then
                 vim.notify(
@@ -679,9 +910,9 @@ function M.find_references(opts)
             show(mapping_items, native_items)
         end
 
-        -- Decrement exactly once per impl (guarded), so a failed definition lookup or a
-        -- not-yet-materialized jdt:// buffer can never leave `pending` above zero and the
-        -- picker unshown.
+        --- One impl is done. Runs exactly once per impl (see the loop below), so a failed
+        --- definition lookup or a not-yet-materialized jdt:// buffer can never leave `pending`
+        --- above zero and the picker unshown.
         local function step_done()
             pending = pending - 1
             if pending == 0 then
@@ -689,96 +920,112 @@ function M.find_references(opts)
             end
         end
 
-        for _, impl_uri in ipairs(impl_uris) do
+        --- Add the @Mapping lines of one impl: the mapper type that the definition request found
+        --- must be a MapStruct `@Mapper`; then only the lines that match the resolved sinks count.
+        ---@param impl_uri string
+        ---@param sinks table[] descriptors from reference_resolver.resolve_sinks
+        ---@param def_result any result of textDocument/definition on the impl's supertype
+        local function add_mapping_items(impl_uri, sinks, def_result)
+            local iface = first_location(def_result)
+            if not iface then
+                return
+            end
+            local ibuf = vim.uri.to_buf(iface.uri)
+            vim.fn.bufload(ibuf)
+            if not declares_mapper(ibuf) then
+                log.debug("supertype not @Mapper, skipping:", iface.uri)
+                return
+            end
+            log.debug("impl", impl_uri, "-> @Mapper", iface.uri)
+            local iface_file = vim.uri.to_fname(iface.uri)
+            for _, mp in ipairs(reference_resolver.mappings_for_sinks(ibuf, sinks, names)) do
+                local dedup_key = iface.uri .. ":" .. mp.lnum
+                if not seen_mapping[dedup_key] then
+                    seen_mapping[dedup_key] = true
+                    -- Highlight the matched word (source/target segment) when the resolver
+                    -- located it; else the line.
+                    local pos_col = mp.hl_start or mp.col
+                    local end_pos = mp.hl_end and { mp.lnum, mp.hl_end } or nil
+                    table.insert(mapping_items, make_item(iface_file, mp.lnum, pos_col, mp.text, end_pos))
+                end
+            end
+        end
+
+        --- Start the @Mapping lookup of one candidate impl. Only a file that passes the
+        --- "generated impl" check is loaded into a buffer. From each of its references we
+        --- resolve the enclosing @Override mapping method + target sink (climbing private
+        --- helper methods that override nothing), then ask jdtls for the mapper type in the
+        --- impl's supertype clause (works past private helpers).
+        ---@param impl_uri string
+        ---@return boolean started true when the definition request is out: its answer calls `step_done`
+        local function start_mapping_lookup(impl_uri)
+            if not qualifies_as_generated_impl(impl_uri) then
+                return false
+            end
             local mbuf = vim.uri.to_buf(impl_uri)
             vim.fn.bufload(mbuf)
-            local pos = qualifies_as_generated_impl(mbuf, impl_uri) and mapper_impl_supertype_pos(mbuf) or nil
-
-            -- Resolve, from each reference in this impl, the enclosing @Override mapping
-            -- method + target sink (climbing private helper methods that override
-            -- nothing). These pin the exact interface @Mapping below.
+            local pos = mapper_impl_supertype_pos(mbuf)
+            if not pos then
+                -- Not the generated shape (no `*Impl` class with a supertype clause).
+                return false
+            end
             local sinks = {}
-            if pos then
-                for _, ref in ipairs(impl_refs[impl_uri]) do
-                    local part, truncated = reference_resolver.resolve_sinks(mbuf, ref.line, ref.character)
-                    vim.list_extend(sinks, part)
-                    depth_truncated = depth_truncated or truncated
-                end
+            for _, ref in ipairs(impl_refs[impl_uri]) do
+                local part, truncated = reference_resolver.resolve_sinks(mbuf, ref.line, ref.character)
+                vim.list_extend(sinks, part)
+                depth_truncated = depth_truncated or truncated
             end
-
-            if not pos or #sinks == 0 then
-                -- Not a generated mapper impl (hand-written `*Impl`, no supertype clause,
-                -- …) or nothing resolvable: keep native references only.
+            if #sinks == 0 then
+                return false
+            end
+            return request("textDocument/definition", {
+                textDocument = { uri = impl_uri },
+                position = { line = pos.row, character = pos.col },
+            }, function(_, def_result)
+                local ok, err = pcall(add_mapping_items, impl_uri, sinks, def_result)
+                if not ok then
+                    log.warn("@Mapping lookup failed for", impl_uri, ":", err)
+                end
                 step_done()
-            else
-                -- Resolve the mapper type from the impl supertype clause (works past
-                -- private helpers), confirm it is a MapStruct `@Mapper`, then match only
-                -- the resolved methods' @Mapping(target ~ sink) lines.
-                local sent = client:request("textDocument/definition", {
-                    textDocument = { uri = impl_uri },
-                    position = { line = pos.row, character = pos.col },
-                }, function(_, def_result)
-                    vim.schedule(function()
-                        local iface = first_location(def_result)
-                        if iface then
-                            local ibuf = vim.uri.to_buf(iface.uri)
-                            vim.fn.bufload(ibuf)
-                            if declares_mapper(ibuf) then
-                                log.debug("impl", impl_uri, "-> @Mapper", iface.uri)
-                                local ok, mappings = pcall(reference_resolver.mappings_for_sinks, ibuf, sinks, names)
-                                if ok and mappings then
-                                    local iface_file = vim.uri.to_fname(iface.uri)
-                                    for _, mp in ipairs(mappings) do
-                                        local dedup_key = iface.uri .. ":" .. mp.lnum
-                                        if not seen_mapping[dedup_key] then
-                                            seen_mapping[dedup_key] = true
-                                            -- Highlight the matched word (source/target segment)
-                                            -- when the resolver located it; else the line.
-                                            local pos_col = mp.hl_start or mp.col
-                                            local end_pos = mp.hl_end and { mp.lnum, mp.hl_end } or nil
-                                            table.insert(
-                                                mapping_items,
-                                                make_item(iface_file, mp.lnum, pos_col, mp.text, end_pos)
-                                            )
-                                        end
-                                    end
-                                elseif not ok then
-                                    log.warn("mappings_for_sinks failed:", mappings)
-                                end
-                            else
-                                log.debug("supertype not @Mapper, skipping:", iface.uri)
-                            end
-                        end
-                        step_done()
-                    end)
-                end)
-                -- A definition request that fails to send would never call step_done via
-                -- its callback; decrement here so the impl join can never stall.
-                if not sent then
-                    step_done()
-                end
+            end)
+        end
+
+        -- The @Mapping lookups get their own timeout. The references are complete at this
+        -- point, so when a lookup hangs they are shown with the @Mapping lines found so far.
+        arm_watchdog(function()
+            log.warn("@Mapping lookup timed out; impls still open:", pending)
+            finish()
+            vim.notify(
+                "[MapStruct] Reference search timed out while it resolved the @Mapping lines: some may be missing",
+                vim.log.levels.WARN
+            )
+        end)
+
+        -- An error in the work for one impl (a failing autocmd while its buffer loads, a
+        -- treesitter error, …) must not cost the references: log it and count the impl as done.
+        -- `step_done` runs here exactly when no definition answer will call it.
+        for _, impl_uri in ipairs(impl_uris) do
+            local ok, started = pcall(start_mapping_lookup, impl_uri)
+            if not ok then
+                log.warn("@Mapping lookup failed for", impl_uri, ":", started)
+            end
+            if not (ok and started) then
+                step_done()
             end
         end
     end
 
-    -- Union references for the symbol under the cursor AND its sibling field/accessors
-    -- (get/set/is + record accessor) declared in the SAME enclosing type. MapStruct emits
-    -- accessor-based code, so `gr` on a bare field can otherwise miss the generated
-    -- usages; querying the siblings makes it work regardless of which one you invoke on.
-    -- Siblings are found only in the current buffer (the model class) and scoped to the
-    -- enclosing type, so same-named members of sibling classes are never conflated.
+    -- Union references for the symbol under the cursor AND, when the cursor is on the
+    -- declaration of a field / accessor, its sibling field/accessors (get/set/is + record
+    -- accessor) declared in the SAME enclosing type. MapStruct emits accessor-based code, so
+    -- `gr` on a bare field can otherwise miss the generated usages; querying the siblings
+    -- makes it work regardless of which declaration you invoke on. On a usage, a parameter
+    -- or a local variable there are no siblings (the members of the enclosing type are not
+    -- related to that symbol), so only the cursor position is searched. The resolver never
+    -- returns the member under the cursor, so no position is searched twice.
     local names = reference_resolver.property_sibling_names(field_name)
-    local raw_positions = augment and reference_resolver.sibling_declaration_positions(bufnr, row, col, names) or {}
-    table.insert(raw_positions, 1, { line = row, character = col })
-
-    local positions, seen_pos = {}, {}
-    for _, p in ipairs(raw_positions) do
-        local key = p.line .. ":" .. p.character
-        if not seen_pos[key] then
-            seen_pos[key] = true
-            positions[#positions + 1] = p
-        end
-    end
+    local positions = augment and reference_resolver.sibling_declaration_positions(bufnr, row, col, names) or {}
+    table.insert(positions, 1, { line = row, character = col })
 
     local doc_params = vim.lsp.util.make_text_document_params(bufnr)
     local all_locations, seen_loc = {}, {}
@@ -789,6 +1036,8 @@ function M.find_references(opts)
     -- for a search that actually broke; report_request_errors surfaces them instead.
     local ref_errors = {}
 
+    --- Add the locations of one references answer to the union (deduplicated by position).
+    ---@param locs lsp.Location[]|nil
     local function collect(locs)
         for _, loc in ipairs(locs or {}) do
             local uri = loc.uri or loc.targetUri
@@ -803,9 +1052,9 @@ function M.find_references(opts)
         end
     end
 
-    --- Surface failed references requests. With no location at all the failure replaces
-    --- the spinner (and the misleading "No references found"); with partial results a
-    --- warning is shown and the picker still opens.
+    --- Surface failed references requests. With no location at all the failure ends the
+    --- search and replaces the spinner (and the misleading "No references found"); with
+    --- partial results a warning is shown and the picker still opens.
     ---@return boolean fatal true when there is nothing to show
     local function report_request_errors()
         if #ref_errors == 0 then
@@ -830,7 +1079,8 @@ function M.find_references(opts)
             vim.notify(msg, vim.log.levels.WARN)
             return false
         end
-        if finished then
+        end_search()
+        if spinner_stopped then
             -- Watchdog already stopped the spinner (late answer): plain notification.
             vim.notify(msg, vim.log.levels.ERROR)
         else
@@ -841,6 +1091,7 @@ function M.find_references(opts)
         return true
     end
 
+    --- Every references request has its answer: the scope goes back, then the union is resolved.
     local function on_refs_done()
         restore_scope()
         if report_request_errors() then
@@ -853,6 +1104,7 @@ function M.find_references(opts)
         process(all_locations, names)
     end
 
+    --- One references request is done (answered, failed, or not sent).
     local function step_ref()
         pending_refs = pending_refs - 1
         if pending_refs == 0 then
@@ -860,35 +1112,41 @@ function M.find_references(opts)
         end
     end
 
-    -- One references request per unique position; join on a pending counter, then resolve
-    -- the union once. A request that fails to send still decrements (scheduled, after the
-    -- loop) so the join — and the spinner — can never stall.
+    -- The scope switch comes last, right before the requests: the watchdog is already armed,
+    -- and `end_search` restores the scope on every other way out.
+    restore_scope = override_search_scope(client, search_scope)
+
+    -- One references request per position; join on a pending counter, then resolve the union
+    -- once. A request that fails to send still decrements (scheduled, after the loop) so the
+    -- join — and the spinner — can never stall.
     for _, qp in ipairs(positions) do
-        local sent = client:request("textDocument/references", {
+        local sent = request("textDocument/references", {
             textDocument = doc_params,
             position = { line = qp.line, character = qp.character },
             context = { includeDeclaration = true },
         }, function(err, locations)
-            vim.schedule(function()
-                if err then
-                    local msg = err.message or vim.inspect(err)
-                    log.warn(
-                        "references request failed:",
-                        msg,
-                        "code:",
-                        tostring(err.code),
-                        "at",
-                        qp.line .. ":" .. qp.character
-                    )
-                    ref_errors[#ref_errors + 1] = msg
-                end
-                collect(locations)
-                step_ref()
-            end)
+            if err then
+                local msg = err.message or vim.inspect(err)
+                log.warn(
+                    "references request failed:",
+                    msg,
+                    "code:",
+                    tostring(err.code),
+                    "at",
+                    qp.line .. ":" .. qp.character
+                )
+                ref_errors[#ref_errors + 1] = msg
+            end
+            collect(locations)
+            step_ref()
         end, bufnr)
         if not sent then
             ref_errors[#ref_errors + 1] = "request could not be sent to jdtls"
-            vim.schedule(step_ref)
+            vim.schedule(function()
+                if active_search == search then
+                    step_ref()
+                end
+            end)
         end
     end
 end

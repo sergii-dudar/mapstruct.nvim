@@ -10,16 +10,27 @@ local log = logging_util.new({ name = "MapStruct.BlinkSource", filename = "mapst
 local source = {}
 local completion_item_kind = nil
 
+-- Reasons of `mapstruct.get_completions` that pass with time (jdtls finishes its start, the
+-- server comes up). The empty answer for them is marked incomplete, so that blink asks again
+-- at the next key and does not keep the empty list for the rest of the word.
+local RETRY_REASONS = {
+    jdtls_not_ready = true,
+    server_unavailable = true,
+}
+
 --- Suppress blink.cmp's manual-trigger "Loading..." placeholder menu (idempotent).
 ---
 --- On a manual (`<C-space>`) trigger, blink arms a 500ms timer that draws a "Loading..."
---- item until a source answers (blink/cmp/completion/init.lua -> menu.open_loading). The
---- MapStruct source is IPC/JDTLS-backed: it can be slow, and on a stalled type resolution
---- it may never answer for a given context id, leaving that placeholder stranded on screen
---- with no way to clear it. There is no config knob for the loading menu, so we replace
---- menu.open_loading with a no-op: nothing is shown until real items arrive (which still
---- render normally via menu.open_with_items). The patch is global once applied, which is
---- exactly the desired "never show Loading..." behaviour.
+--- item (blink/cmp/completion/init.lua -> menu.open_loading). Only the next show or hide of
+--- the completion list stops that timer or replaces the item. The MapStruct source is
+--- IPC/JDTLS-backed and can answer late (server start, type resolution, retries), so the
+--- placeholder can stay on screen for all that time. The engine answers every request that
+--- is not cancelled (the context resolution has a watchdog), so this is a display choice
+--- and not a guard against a missing answer. There is no config knob for the loading menu,
+--- so we replace menu.open_loading with a no-op: nothing is shown until real items arrive
+--- (which still render normally via menu.open_with_items).
+--- NOTE: the replacement is global. From the moment this provider is created it applies to
+--- every blink source and every filetype, for the rest of the session.
 local function suppress_loading_menu()
     local ok, menu = pcall(require, "blink.cmp.completion.windows.menu")
     if ok and not menu.__mapstruct_loading_suppressed then
@@ -187,9 +198,11 @@ function source:get_completions(ctx, callback)
     ctx = ctx or {}
     local cursor = ctx.cursor or vim.api.nvim_win_get_cursor(0)
 
-    -- Cancellation token handed to the engine: blink calls the returned cancel function when
-    -- this request is superseded (new context) or the menu is closed. The engine checks it
-    -- before answering and before scheduling a retry, so a stale request cannot resurface.
+    -- Cancellation token handed to the engine. blink calls the returned cancel function when
+    -- it replaces this request with a newer one for this provider (list:destroy() in
+    -- blink/cmp/sources/lib/provider). It does not call it when the menu is only closed: such
+    -- a request runs to its end and blink drops the answer. The engine checks the token
+    -- before answering and before scheduling a retry, so a superseded request cannot resurface.
     local token = { cancelled = false }
 
     -- Get cursor position (ctx uses 1-indexed line, 0-indexed character)
@@ -202,14 +215,25 @@ function source:get_completions(ctx, callback)
 
     -- Get completions from MapStruct module
     -- Note: get_completions will internally call get_completion_context
-    mapstruct.get_completions(params, function(result, err)
+    mapstruct.get_completions(params, function(result, err, reason)
         if token.cancelled then
             return
         end
 
         if err then
-            log.warn("get_completions failed:", err)
-            callback({ items = {}, is_incomplete_forward = false, is_incomplete_backward = false })
+            -- `reason` is set when there is nothing to complete here (the cursor is not in a
+            -- mapping context, jdtls is not ready, the server is not available): that is the
+            -- normal case for most requests in a mapper file. Without a reason it is a failure.
+            if reason ~= nil then
+                log.debug("get_completions: no completions:", reason, err)
+            else
+                log.warn("get_completions failed:", err)
+            end
+            callback({
+                items = {},
+                is_incomplete_forward = RETRY_REASONS[reason] == true,
+                is_incomplete_backward = false,
+            })
             return
         end
 
