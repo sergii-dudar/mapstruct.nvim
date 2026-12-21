@@ -205,8 +205,9 @@ I made the plugin for [blink.cmp](https://github.com/saghen/blink.cmp): it is th
 it is the easiest one to integrate. Go to definition and references do not use blink.cmp.
 
 Support for the built-in completion of Neovim or for nvim-cmp is possible, but it needs a small LSP wrapper around
-[`get_completions`](docs/API.md#get_completionsparams-callback). At this time I am the only user of the plugin, so I
-do not plan this work.
+[`get_completions`](docs/API.md#get_completionsparams-callback). You can make it, for example, with
+[none-ls.nvim](https://github.com/nvimtools/none-ls.nvim). At this time I am the only user of the plugin, so I do not
+plan this work.
 
 ## Known issues
 
