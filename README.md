@@ -197,6 +197,17 @@ There are two limits:
 - The method below the `@Mapping` must be complete. For example, without the `;` at its end, Treesitter can join it
   with the next method, and the completion is empty.
 
+## Limitations
+
+### Completion works only with blink.cmp
+
+I made the plugin for [blink.cmp](https://github.com/saghen/blink.cmp): it is the completion engine that I use, and
+it is the easiest one to integrate. Go to definition and references do not use blink.cmp.
+
+Support for the built-in completion of Neovim or for nvim-cmp is possible, but it needs a small LSP wrapper around
+[`get_completions`](docs/API.md#get_completionsparams-callback). At this time I am the only user of the plugin, so I
+do not plan this work.
+
 ## Known issues
 
 ### "Class not found" after you add a library
