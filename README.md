@@ -61,7 +61,9 @@ before I moved it to its own repository.
 ## Requirements
 
 - Neovim 0.13 (the version I use and test with) and the Java Treesitter parser.
-- jdtls, attached to the project.
+- jdtls, attached to the project. For the best experience, keep its incremental build on
+  (`java.autobuild.enabled = true`, the default of jdtls). Each change in your classes is then available to the
+  server almost instantly after you save the file.
 - Java 25 or later, for the server.
 - [blink.cmp](https://github.com/saghen/blink.cmp), [snacks.nvim](https://github.com/folke/snacks.nvim) and
   [reef.nvim](https://github.com/sergii-dudar/reef.nvim).
@@ -113,7 +115,8 @@ before I moved it to its own repository.
        local params = { bufnr = vim.api.nvim_get_current_buf(), row = cursor[1] - 1, col = cursor[2] }
        if mapstruct.is_mapper_file() and mapstruct.can_goto_path_definition(params) then
            mapstruct.goto_path_definition()
-           # or mapstruct.goto_path_definition({ is_open_as_floating_win = true }) in case you want see definition in preview
+           -- or, to see the definition in a preview:
+           -- mapstruct.goto_path_definition({ is_open_as_floating_win = true })
        else
            vim.lsp.buf.definition()
        end
@@ -165,6 +168,35 @@ Run `busted` in the repo root. The specs use the shared test helper of reef.nvim
 `demo/demo.tape` drives a real Neovim with jdtls and blink.cmp, with the keys of my config. The demo project
 uses MapStruct 1.6.3: it and its processor must be in the local Maven repository.
 
+## Common questions
+
+### Does the completion work when the project is not compiled?
+
+Yes. You do not have to run `mvn compile` or a Gradle build, and the code can have errors.
+
+- **The mapper** does not have to compile, and you do not have to save it. The plugin reads it with Treesitter,
+  directly from the buffer.
+- **The model classes** are the only compiled code that the plugin uses. The Java server reads their fields and
+  methods from the class files with reflection, without `javap`. jdtls makes these files when it opens the project
+  and each time you save a class, also when the class has errors.
+- **A new field** in a model is in the completion approximately 1 second after you save the model. The server reads
+  the classes again for each request, so a restart is not necessary.
+
+This is reliable during normal development. A test with the real jdtls and a Maven project that was never compiled
+gave the correct completion in each of these states:
+
+- a new project, without a `target` folder
+- a mapper with an annotation that is not closed, or with an unknown type
+- a model with a type error or a syntax error
+- a different class that does not compile
+
+There are two limits:
+
+- jdtls must compile the models. If you set `java.autobuild.enabled` to `false`, you get "Class not found" until you
+  compile the project.
+- The method below the `@Mapping` must be complete. For example, without the `;` at its end, Treesitter can join it
+  with the next method, and the completion is empty.
+
 ## Known issues
 
 ### "Class not found" after you add a library
@@ -181,7 +213,7 @@ server does not know the library. There are two solutions.
 1. Update the project in jdtls, for example with `:JdtUpdateConfig` of nvim-jdtls.
 2. Run `:MapStructRestart`.
 
-The classpath stays in a cache for 1 minute. If you still get the error, wait 1 minute and run the command again.
+The new server reads the current classpath from jdtls.
 
 **Restart the server with a hook:** jdtls sends the event `ClasspathUpdated` (type 100) when the classpath changes,
 for example after a project update. This hook clears the cache and stops the server. The next request starts the

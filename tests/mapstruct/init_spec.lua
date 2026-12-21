@@ -21,7 +21,8 @@ describe("mapstruct server orchestration", function()
         local vim_double = helper.reset_vim()
 
         -- What each test controls: the clock (ms), an error of the spinner, the answer of the context.
-        env = { now = 1000, spinner_error = nil, ctx_result = nil, ctx_opts = nil }
+        -- `starts_at_cache_clear`: for each clear of the classpath cache, the server starts before it.
+        env = { now = 1000, spinner_error = nil, ctx_result = nil, ctx_opts = nil, starts_at_cache_clear = {} }
         vim_double.uv.now = function()
             return env.now
         end
@@ -62,7 +63,9 @@ describe("mapstruct server orchestration", function()
             is_jdtls_ready = function()
                 return true
             end,
-            clear_cache = noop,
+            clear_cache = function()
+                table.insert(env.starts_at_cache_clear, fake_server.start_calls)
+            end,
             set_log_level = noop,
         })
 
@@ -284,6 +287,20 @@ describe("mapstruct server orchestration", function()
         -- then
         assert.are.equal(2, fake_server.start_calls)
         assert.is_true(outcome.success)
+    end)
+
+    it("clears the classpath cache before the start of a restart", function()
+        -- given: a running server, started with the classpath of that time
+        explore({})
+        finish_start(true)
+        assert.are.same({}, env.starts_at_cache_clear)
+
+        -- when: a library was added to the project, and the user restarts the server
+        mapstruct.restart()
+
+        -- then: the cache is cleared one time, before the second start reads the classpath
+        assert.are.same({ 1 }, env.starts_at_cache_clear)
+        assert.are.equal(2, fake_server.start_calls)
     end)
 
     it("ends the start and answers the callers when the start raises an error", function()

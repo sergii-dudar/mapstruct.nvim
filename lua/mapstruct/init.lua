@@ -797,12 +797,18 @@ function M.get_status()
 end
 
 --- Restart the server: graceful stop, then a start that honours callers queued meanwhile.
+--- The new server gets the current classpath of jdtls, not the one that reef has cached: a
+--- library that was added to the project is the usual reason for a restart.
 ---@param callback? fun(success: boolean, err?: string)
 function M.restart(callback)
     log.info("Restarting server...")
     vim.notify("[MapStruct] Restarting server...", vim.log.levels.INFO)
     server.stop(function()
         vim.defer_fn(function()
+            if state.use_jdtls_classpath then
+                classpath_util.clear_cache()
+                log.info("Cleared classpath cache for server restart")
+            end
             ensure_server_running(function(success, err)
                 if callback then
                     callback(success, err)
