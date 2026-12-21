@@ -29,8 +29,10 @@ server when it is necessary and stops it when Neovim exits.
 
 The plugin is made for speed: the completion must keep up with your typing and must never block the editor.
 
-- **One server for each Neovim.** The Java server starts one time and stays in memory. Each completion is one
-  small request to it.
+- **A lightweight server.** The Java server is very light, cheap and fast. I made it for this one task, with the
+  goal to be as light and as fast as possible.
+- **One server for each Neovim, on demand.** The server starts one time, at the first request that needs it, and
+  stays in memory. Each completion is one small request to it.
 - **A local Unix socket.** Neovim and the server send JSON lines over a socket, without HTTP.
 - **Treesitter in Neovim.** The plugin finds the annotation, the method and the path in the syntax tree of the buffer.
 - **Asynchronous completion.** The type lookups of a completion run asynchronously, and you can type while they
@@ -39,11 +41,11 @@ The plugin is made for speed: the completion must keep up with your typing and m
 - **Caches.** The types of each mapper method and the results of the type lookups stay in memory for 5 minutes
   after their last use, so the next completion in the mapper is faster.
 
-| Step (demo project) | Time |
-|---|---|
-| ping | 0.1 ms |
-| completion, warm caches | approximately 1 ms |
-| first completion, with the server start | 0.4–0.6 s |
+| Step (demo project)                     | Time               |
+| --------------------------------------- | ------------------ |
+| ping                                    | 0.1 ms             |
+| completion, warm caches                 | approximately 1 ms |
+| first completion, with the server start | 0.4–0.6 s          |
 
 I measured these times with the demo project (see [Demo](#demo)) on an Apple M1 Pro: the median of 50 runs, and
 the range of three server starts. In a large project, the first completion can take more time.
@@ -110,6 +112,7 @@ before I moved it to its own repository.
        local params = { bufnr = vim.api.nvim_get_current_buf(), row = cursor[1] - 1, col = cursor[2] }
        if mapstruct.is_mapper_file() and mapstruct.can_goto_path_definition(params) then
            mapstruct.goto_path_definition()
+           # or mapstruct.goto_path_definition({ is_open_as_floating_win = true }) in case you want see definition in preview
        else
            vim.lsp.buf.definition()
        end
@@ -161,9 +164,45 @@ Run `busted` in the repo root. The specs use the shared test helper of reef.nvim
 `demo/demo.tape` drives a real Neovim with jdtls and blink.cmp, with the keys of my config. The demo project
 uses MapStruct 1.6.3: it and its processor must be in the local Maven repository.
 
+## Known issues
+
+### "Class not found" after you add a library
+
+```
+[MapStruct] Error exploring path: Class not found: com.example.Money
+```
+
+The server gets the project classpath one time, at its start from jdtls. If you add a library to the project after that, the
+server does not know the library. There are two solutions.
+
+**Restart the server with the command:**
+
+1. Update the project in jdtls, for example with `:JdtUpdateConfig` of nvim-jdtls.
+2. Run `:MapStructRestart`.
+
+The classpath stays in a cache for 1 minute. If you still get the error, wait 1 minute and run the command again.
+
+**Restart the server with a hook:** jdtls sends the event `ClasspathUpdated` (type 100) when the classpath changes,
+for example after a project update. This hook clears the cache and stops the server. The next request starts the
+server again with the new classpath. Add it to your Neovim config:
+
+```lua
+local previous = vim.lsp.handlers["language/eventNotification"]
+vim.lsp.handlers["language/eventNotification"] = function(err, result, ctx)
+    if result and result.eventType == 100 and package.loaded["mapstruct"] then
+        require("reef.java.classpath").clear_cache()
+        require("mapstruct").stop()
+    end
+    if previous then
+        return previous(err, result, ctx)
+    end
+end
+```
+
 ## More
 
 - [API](docs/API.md), [blink.cmp source](docs/BLINK_SOURCE.md), [path goto](docs/PATH_GOTO.md),
   [completion example](docs/COMPLETION_EXAMPLE.md).
 
 **Status: stable beta.** I use the plugin every day, and it has automated tests. The API can still change.
+
